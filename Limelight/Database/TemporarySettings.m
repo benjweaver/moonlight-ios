@@ -87,6 +87,7 @@
     self.absoluteTouchMode = settings.absoluteTouchMode;
     self.statsOverlay = settings.statsOverlay;
     self.pencilAsPen = settings.pencilAsPen;
+    self.swipeGestures = [settings.swipeGestures integerValue];
 #endif
     self.uniqueId = settings.uniqueId;
     

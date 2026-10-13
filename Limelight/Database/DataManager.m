@@ -68,7 +68,8 @@
                   btMouseSupport:(BOOL)btMouseSupport
                absoluteTouchMode:(BOOL)absoluteTouchMode
                     statsOverlay:(BOOL)statsOverlay
-                     pencilAsPen:(BOOL)pencilAsPen {
+                     pencilAsPen:(BOOL)pencilAsPen
+                    swipeGestures:(NSInteger)swipeGestures {
     
     [_managedObjectContext performBlockAndWait:^{
         Settings* settingsToSave = [self retrieveSettings];
@@ -89,6 +90,7 @@
         settingsToSave.absoluteTouchMode = absoluteTouchMode;
         settingsToSave.statsOverlay = statsOverlay;
         settingsToSave.pencilAsPen = pencilAsPen;
+        settingsToSave.swipeGestures = [NSNumber numberWithInteger:swipeGestures];
         
         [self saveData];
     }];

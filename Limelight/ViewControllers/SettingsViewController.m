@@ -244,6 +244,7 @@ BOOL isCustomResolution(CGSize res) {
     [self.touchModeSelector addTarget:self action:@selector(touchModeChanged) forControlEvents:UIControlEventValueChanged];
     [self.statsOverlaySelector setSelectedSegmentIndex:currentSettings.statsOverlay ? 1 : 0];
     [self.pencilAsPenSelector setSelectedSegmentIndex:currentSettings.pencilAsPen ? 1 : 0];
+    [self.swipeGestureSelector setSelectedSegmentIndex:currentSettings.swipeGestures];
     [self.btMouseSelector setSelectedSegmentIndex:currentSettings.btMouseSupport ? 1 : 0];
     [self.optimizeSettingsSelector setSelectedSegmentIndex:currentSettings.optimizeGames ? 1 : 0];
     [self.framePacingSelector setSelectedSegmentIndex:currentSettings.useFramePacing ? 1 : 0];
@@ -539,6 +540,7 @@ BOOL isCustomResolution(CGSize res) {
     BOOL absoluteTouchMode = [self.touchModeSelector selectedSegmentIndex] == 1;
     BOOL statsOverlay = [self.statsOverlaySelector selectedSegmentIndex] == 1;
     BOOL pencilAsPen = [self.pencilAsPenSelector selectedSegmentIndex] == 1;
+    NSInteger swipeGestures = [self.swipeGestureSelector selectedSegmentIndex];
     BOOL enableHdr = [self.hdrSelector selectedSegmentIndex] == 1;
     [dataMan saveSettingsWithBitrate:_bitrate
                            framerate:framerate
@@ -556,7 +558,8 @@ BOOL isCustomResolution(CGSize res) {
                       btMouseSupport:btMouseSupport
                    absoluteTouchMode:absoluteTouchMode
                         statsOverlay:statsOverlay
-                         pencilAsPen:pencilAsPen];
+                         pencilAsPen:pencilAsPen
+                        swipeGestures:swipeGestures];
 }
 
 - (void)didReceiveMemoryWarning {

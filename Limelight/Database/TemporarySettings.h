@@ -35,6 +35,7 @@
 @property (nonatomic) BOOL absoluteTouchMode;
 @property (nonatomic) BOOL statsOverlay;
 @property (nonatomic) BOOL pencilAsPen;
+@property (nonatomic) NSInteger swipeGestures;
 
 - (id) initFromSettings:(Settings*)settings;
 

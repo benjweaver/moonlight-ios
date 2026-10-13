@@ -12,6 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface AbsoluteTouchHandler : UIResponder
 
+// 0 = off, 1 = Mac host shortcuts, 2 = Windows host shortcuts
+@property (nonatomic) NSInteger swipeGestures;
+
 -(id)initWithView:(StreamView*)view;
 
 @end

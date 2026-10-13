@@ -108,7 +108,9 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 #else
     // iOS uses RelativeTouchHandler or AbsoluteTouchHandler depending on user preference
     if (settings.absoluteTouchMode) {
-        self->touchHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
+        AbsoluteTouchHandler* absoluteHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
+        absoluteHandler.swipeGestures = settings.swipeGestures;
+        self->touchHandler = absoluteHandler;
     }
     else {
         self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];

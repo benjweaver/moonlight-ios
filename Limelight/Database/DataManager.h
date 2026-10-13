@@ -29,7 +29,8 @@
                   btMouseSupport:(BOOL)btMouseSupport
                absoluteTouchMode:(BOOL)absoluteTouchMode
                     statsOverlay:(BOOL)statsOverlay
-                     pencilAsPen:(BOOL)pencilAsPen;
+                     pencilAsPen:(BOOL)pencilAsPen
+                    swipeGestures:(NSInteger)swipeGestures;
 
 - (NSArray*) getHosts;
 - (void) updateHost:(TemporaryHost*)host;
