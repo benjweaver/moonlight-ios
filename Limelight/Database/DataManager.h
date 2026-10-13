@@ -28,7 +28,8 @@
                        enableHdr:(BOOL)enableHdr
                   btMouseSupport:(BOOL)btMouseSupport
                absoluteTouchMode:(BOOL)absoluteTouchMode
-                    statsOverlay:(BOOL)statsOverlay;
+                    statsOverlay:(BOOL)statsOverlay
+                     pencilAsPen:(BOOL)pencilAsPen;
 
 - (NSArray*) getHosts;
 - (void) updateHost:(TemporaryHost*)host;
