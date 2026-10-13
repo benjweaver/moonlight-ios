@@ -32,6 +32,8 @@ Settings under test: Touch Mode (Touchpad or Touchscreen) and Treat Pencil as Pe
 - [ ] Hover distance changes the host's hover state in an app that reads it.
 - [ ] Move from hover to contact and back with no jump or stuck button.
 - [ ] Lift out of hover range: the host pointer stops (no stuck hover).
+- [ ] Hover, then touch down repeatedly: the host should not flicker out of and back into hover range on each stroke. The client waits 30 ms before sending a hover leave because UIKit may end the hover just before delivering the touch; confirm that delay is enough, and if not, log the order of the two callbacks.
+- [ ] Squeeze while hovering, then press down: the stroke is a right-drag (secondary button held), and the button is released after the stroke.
 
 ## Palm rejection
 - [ ] Rest the palm on the screen while drawing with the Pencil in a direct-touch app: only the Pencil draws, or palm contacts are ignored by the host. Note what happens, because iPadOS does not filter touches to a custom view automatically.
