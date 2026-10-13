@@ -67,6 +67,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     NSMapTable<UITouch*, NSNumber*>* nativeFingerIds;
     UITouch* activePenTouch;
     BOOL penHovering;
+    BOOL penHoverLeavePending;
     BOOL penEraserActive;
     BOOL penSecondaryArmed;
 #endif
@@ -338,6 +339,34 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
                    [self getTiltFromAltitudeAngle:touch.altitudeAngle]);
 }
 
+- (void)sendPenHoverLeaveForTouch:(UITouch*)touch {
+    CGPoint location;
+    [self normalizeLocation:[touch locationInView:self] into:&location];
+    LiSendPenEvent(LI_TOUCH_EVENT_HOVER_LEAVE, [self currentPenTool], 0, location.x, location.y,
+                   0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+}
+
+// If UIKit never delivers the end of a touch we're tracking, release it on the host
+// so the pen or a finger can't get stuck down (and keep rejecting everything else).
+- (void)pruneStaleNativeTouches:(UIEvent*)event {
+    NSSet* liveTouches = [event allTouches];
+    
+    if (activePenTouch != nil && ![liveTouches containsObject:activePenTouch]) {
+        LiSendPenEvent(LI_TOUCH_EVENT_CANCEL, [self currentPenTool], 0, 0.0f, 0.0f, 0.0f,
+                       0.0f, 0.0f, LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
+        activePenTouch = nil;
+        penSecondaryArmed = NO;
+    }
+    
+    for (UITouch* touch in [[nativeFingerIds keyEnumerator] allObjects]) {
+        if (![liveTouches containsObject:touch]) {
+            LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL, [nativeFingerIds objectForKey:touch].unsignedIntValue,
+                             0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+            [nativeFingerIds removeObjectForKey:touch];
+        }
+    }
+}
+
 - (void)handlePenTouch:(UITouch*)touch withEvent:(UIEvent*)event {
     switch (touch.phase) {
         case UITouchPhaseBegan: {
@@ -384,6 +413,12 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
             
             // The squeeze only applies to one stroke
             penSecondaryArmed = NO;
+            
+            // The pen left hover range while it was touching, so tell the host now
+            if (penHoverLeavePending) {
+                penHoverLeavePending = NO;
+                [self sendPenHoverLeaveForTouch:touch];
+            }
             break;
             
         default:
@@ -484,6 +519,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         penHovering = NO;
     }
     
+    penHoverLeavePending = NO;
     penSecondaryArmed = NO;
 }
 
@@ -495,6 +531,8 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     if (!penActive && !fingersActive) {
         return touches;
     }
+    
+    [self pruneStaleNativeTouches:event];
     
     NSMutableSet* remaining = [touches mutableCopy];
     for (UITouch* touch in touches) {
@@ -570,7 +608,16 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         case UIGestureRecognizerStateFailed:
             penHovering = NO;
             if (activePenTouch != nil) {
+                // Send it when the contact ends
+                penHoverLeavePending = YES;
                 return;
+            }
+            
+            // A squeeze while hovering holds the button, so let go of it
+            if (penSecondaryArmed) {
+                penSecondaryArmed = NO;
+                LiSendPenEvent(LI_TOUCH_EVENT_BUTTON_ONLY, [self currentPenTool], 0,
+                               0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
             }
             type = LI_TOUCH_EVENT_HOVER_LEAVE;
             break;
