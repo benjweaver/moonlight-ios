@@ -306,6 +306,10 @@
 }
 
 - (void) returnToMainFrame {
+#if !TARGET_OS_TV
+    [_streamView cancelAllNativeTouches];
+#endif
+    
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
     
@@ -317,6 +321,10 @@
 
 // This will fire if the user opens control center or gets a low battery message
 - (void)applicationWillResignActive:(NSNotification *)notification {
+#if !TARGET_OS_TV
+    [_streamView cancelAllNativeTouches];
+#endif
+    
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
     }
@@ -376,6 +384,15 @@
         self->_tipLabel.hidden = YES;
         
         [self->_streamView showOnScreenControls];
+        
+#if !TARGET_OS_TV
+        // Native multi-touch needs the raw touches, so the zoom and pan gestures have to go
+        if (self->_scrollView != nil && [self->_streamView isNativeTouchActive]) {
+            self->_scrollView.panGestureRecognizer.enabled = NO;
+            self->_scrollView.pinchGestureRecognizer.enabled = NO;
+            self->_scrollView.delaysContentTouches = NO;
+        }
+#endif
         
         [self->_controllerSupport connectionEstablished];
         
