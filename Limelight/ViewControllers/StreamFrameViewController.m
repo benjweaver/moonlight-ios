@@ -190,7 +190,8 @@
     if (_settings.absoluteTouchMode) {
         _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
 #if !TARGET_OS_TV
-        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
+        // Two fingers scroll the host (see AbsoluteTouchHandler), so panning the zoomed view takes three
+        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:3];
 #endif
         [_scrollView setShowsHorizontalScrollIndicator:NO];
         [_scrollView setShowsVerticalScrollIndicator:NO];
