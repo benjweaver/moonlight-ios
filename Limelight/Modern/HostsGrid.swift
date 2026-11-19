@@ -16,6 +16,10 @@ import UIKit
     @objc(hostsGrid:menuForHost:sourceView:)
     func hostsGrid(_ grid: HostsGrid, menuFor host: TemporaryHost, sourceView: UIView) -> UIMenu?
 
+    /// The card's button: the one of Show Apps and Connect to Desktop that a tap doesn't do.
+    @objc(hostsGrid:didChooseAction:forHost:sourceView:)
+    func hostsGrid(_ grid: HostsGrid, didChoose action: HostCardAction, for host: TemporaryHost, sourceView: UIView)
+
     @objc(hostsGridDidPullToRefresh:)
     func hostsGridDidPullToRefresh(_ grid: HostsGrid)
 
@@ -32,6 +36,11 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
     private var hostsByID: [String: TemporaryHost] = [:]
     private var shownStatus: [String: (name: String, status: HostCardStatus)] = [:]
     private var stateTimer: Timer?
+    /// What a tap on an online, paired card does, as last shown
+    private var tapAction = HostCardAction.tapAction
+    /// Whether any card has a button, which makes every card taller so rows line up
+    private var showsButtons = false
+    private var defaultsObserver: NSObjectProtocol?
 
     @objc init(viewController: UICollectionViewController, delegate: HostsGridDelegate) {
         self.viewController = viewController
@@ -39,15 +48,18 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         collectionView = viewController.collectionView
         super.init()
 
-        collectionView.collectionViewLayout = Self.makeLayout()
+        collectionView.collectionViewLayout = makeLayout()
         collectionView.backgroundColor = .mlBackground
         collectionView.alwaysBounceVertical = true
         collectionView.allowsFocus = true
         collectionView.delegate = self
 
         let registration = UICollectionView.CellRegistration<HostCell, String> { [weak self] cell, _, id in
-            if let host = self?.hostsByID[id] {
-                cell.configure(with: host)
+            guard let self, let host = self.hostsByID[id] else { return }
+            cell.configure(with: host, tapAction: self.tapAction)
+            cell.onAction = { [weak self, weak host] action, view in
+                guard let self, let host else { return }
+                self.delegate?.hostsGrid(self, didChoose: action, for: host, sourceView: view)
             }
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, id in
@@ -67,10 +79,39 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         collectionView.refreshControl = refresh
 
         updateEmptyState()
+
+        // Settings can change what a tap does while this screen is underneath it
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.tapActionMayHaveChanged()
+            }
+        }
     }
 
     deinit {
         stateTimer?.invalidate()
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
+    }
+
+    private func tapActionMayHaveChanged() {
+        let action = HostCardAction.tapAction
+        guard action != tapAction else { return }
+        tapAction = action
+        var snapshot = dataSource.snapshot()
+        snapshot.reconfigureItems(snapshot.itemIdentifiers)
+        dataSource.apply(snapshot, animatingDifferences: false)
+    }
+
+    /// Cards grow to fit a button when any computer is online and paired.
+    private func updateShowsButtons() {
+        let shows = hostsByID.values.contains { HostCardStatus(host: $0) == .online }
+        guard shows != showsButtons else { return }
+        showsButtons = shows
+        collectionView.collectionViewLayout.invalidateLayout()
     }
 
     /// The computer's state in the words its card uses, such as "Online" or "Not paired".
@@ -98,6 +139,7 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         }
         snapshot.reconfigureItems(changed)
         rememberShownStatus()
+        updateShowsButtons()
 
         let animate = collectionView.window != nil
         dataSource.apply(snapshot, animatingDifferences: animate)
@@ -137,6 +179,7 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         guard !changed.isEmpty else { return }
         snapshot.reconfigureItems(changed)
         rememberShownStatus()
+        updateShowsButtons()
         dataSource.apply(snapshot, animatingDifferences: true)
     }
 
@@ -176,8 +219,8 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
 
     // MARK: - Layout
 
-    static func makeLayout() -> UICollectionViewCompositionalLayout {
-        UICollectionViewCompositionalLayout { _, environment in
+    private func makeLayout() -> UICollectionViewCompositionalLayout {
+        UICollectionViewCompositionalLayout { [weak self] _, environment in
             let traits = environment.traitCollection
             let spacing = Theme.Space.medium
             let sideInset = traits.horizontalSizeClass == .regular ? Theme.Space.xLarge : Theme.Space.large
@@ -185,7 +228,7 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
             let target = min(width, UIFontMetrics(forTextStyle: .body).scaledValue(for: Theme.hostCardWidth,
                                                                                     compatibleWith: traits))
             let columns = max(1, Int((width + spacing) / (target + spacing)))
-            let height = HostCell.height(for: traits)
+            let height = HostCell.height(for: traits, withButton: self?.showsButtons ?? false)
 
             let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1.0 / CGFloat(columns)), heightDimension: .absolute(height)))

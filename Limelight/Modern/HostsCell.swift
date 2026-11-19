@@ -40,9 +40,9 @@ enum HostCardStatus: Equatable {
     }
 
     /// What tapping the card does, for VoiceOver.
-    var hint: String {
+    func hint(tapAction: HostCardAction) -> String {
         switch self {
-        case .online: return "Shows its apps."
+        case .online: return tapAction.hint
         case .notPaired: return "Starts pairing."
         case .offline: return "Shows ways to wake it or get help."
         case .checking: return "Connects when Moonlight knows its state."
@@ -70,6 +70,57 @@ enum HostCardStatus: Equatable {
     }
 }
 
+/// The two things an online, paired computer's card can do. One is what a tap does (the user
+/// default `computerTapAction`); the other is the card's button.
+@objc(HostCardAction)
+enum HostCardAction: Int {
+    case apps
+    case desktop
+
+    /// The tap action the user chose; apps unless they chose the desktop.
+    static var tapAction: HostCardAction {
+        UserDefaults.standard.string(forKey: StreamPreferenceKeys.computerTapAction) == "desktop" ? .desktop : .apps
+    }
+
+    var other: HostCardAction { self == .apps ? .desktop : .apps }
+
+    /// The button's words, short enough for a card.
+    var buttonTitle: String {
+        switch self {
+        case .apps: return "Apps"
+        case .desktop: return "Desktop"
+        }
+    }
+
+    /// The full name, for menus and VoiceOver.
+    var title: String {
+        switch self {
+        case .apps: return "Show Apps"
+        case .desktop: return "Connect to Desktop"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .apps: return "square.grid.2x2"
+        case .desktop: return "display"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .apps: return "Shows its apps."
+        case .desktop: return "Connects to its desktop."
+        }
+    }
+}
+
+/// The tap action, for Objective-C.
+@objc(HostCardActions)
+final class HostCardActions: NSObject {
+    @objc static var tapActionIsDesktop: Bool { HostCardAction.tapAction == .desktop }
+}
+
 final class HostCell: UICollectionViewCell {
     static let reuseIdentifier = "HostCell"
 
@@ -86,6 +137,14 @@ final class HostCell: UICollectionViewCell {
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let statusLabel = UILabel()
     private var status: HostCardStatus = .checking
+    /// The card's button: whichever of Apps and Desktop a tap doesn't do. Shown only for online,
+    /// paired computers.
+    private let actionButton = UIButton(type: .system)
+    private var buttonAction: HostCardAction?
+    private var chipAtBottom: NSLayoutConstraint!
+    private var chipAboveButton: NSLayoutConstraint!
+    /// Called when the card's button is used, by touch or by VoiceOver.
+    var onAction: ((HostCardAction, UIView) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -122,7 +181,25 @@ final class HostCell: UICollectionViewCell {
         chip.addSubview(chipStack)
         chip.layer.cornerCurve = .continuous
 
-        for view in [iconView, nameLabel, chip] {
+        var buttonConfig = UIButton.Configuration.gray()
+        buttonConfig.baseForegroundColor = .label
+        buttonConfig.imagePadding = Theme.Space.small
+        buttonConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .subheadline)
+        buttonConfig.cornerStyle = .medium
+        buttonConfig.titleLineBreakMode = .byTruncatingTail
+        buttonConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = UIFont.preferredFont(forTextStyle: .subheadline)
+            return attributes
+        }
+        actionButton.configuration = buttonConfig
+        actionButton.addAction(UIAction { [weak self] _ in
+            guard let self, let action = self.buttonAction else { return }
+            self.onAction?(action, self)
+        }, for: .primaryActionTriggered)
+        actionButton.isHidden = true
+
+        for view in [iconView, nameLabel, chip, actionButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             contentView.addSubview(view)
         }
@@ -140,7 +217,11 @@ final class HostCell: UICollectionViewCell {
             chip.topAnchor.constraint(greaterThanOrEqualTo: nameLabel.bottomAnchor, constant: Self.gap),
             chip.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: pad),
             chip.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -pad),
-            chip.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -pad),
+
+            actionButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: pad),
+            actionButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -pad),
+            actionButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -pad),
+            actionButton.heightAnchor.constraint(greaterThanOrEqualToConstant: Theme.minimumTarget),
 
             chipStack.topAnchor.constraint(equalTo: chip.topAnchor, constant: insets.top),
             chipStack.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -insets.bottom),
@@ -151,6 +232,10 @@ final class HostCell: UICollectionViewCell {
             spinner.widthAnchor.constraint(equalToConstant: Self.spinnerSize),
             spinner.heightAnchor.constraint(equalToConstant: Self.spinnerSize),
         ])
+
+        chipAtBottom = chip.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -pad)
+        chipAboveButton = chip.bottomAnchor.constraint(equalTo: actionButton.topAnchor, constant: -Self.gap)
+        chipAtBottom.isActive = true
 
         isAccessibilityElement = true
         accessibilityTraits = .button
@@ -174,7 +259,9 @@ final class HostCell: UICollectionViewCell {
         chip.layer.cornerRadius = chip.bounds.height / 2
     }
 
-    func configure(with host: TemporaryHost) {
+    /// Shows the computer. `tapAction` is what tapping an online, paired card does; its button
+    /// offers the other action.
+    func configure(with host: TemporaryHost, tapAction: HostCardAction) {
         status = HostCardStatus(host: host)
         nameLabel.numberOfLines = Self.nameLines(for: traitCollection)
         nameLabel.text = host.name
@@ -197,7 +284,32 @@ final class HostCell: UICollectionViewCell {
 
         accessibilityLabel = host.name
         accessibilityValue = status.title
-        accessibilityHint = status.hint
+        accessibilityHint = status.hint(tapAction: tapAction)
+
+        // Online, paired computers offer both actions: the tap does one, the button the other
+        let action: HostCardAction? = status == .online ? tapAction.other : nil
+        buttonAction = action
+        if let action {
+            var config = actionButton.configuration
+            config?.title = action.buttonTitle
+            config?.image = UIImage(systemName: action.symbolName)
+            actionButton.configuration = config
+            actionButton.accessibilityLabel = action.title
+            actionButton.isHidden = false
+            chipAtBottom.isActive = false
+            chipAboveButton.isActive = true
+            // The card is one VoiceOver element, so its button is one of its actions
+            accessibilityCustomActions = [UIAccessibilityCustomAction(name: action.title) { [weak self] _ in
+                guard let self else { return false }
+                self.onAction?(action, self)
+                return true
+            }]
+        } else {
+            actionButton.isHidden = true
+            chipAboveButton.isActive = false
+            chipAtBottom.isActive = true
+            accessibilityCustomActions = nil
+        }
         setNeedsUpdateConfiguration()
     }
 
@@ -222,13 +334,19 @@ final class HostCell: UICollectionViewCell {
     }
 
     /// The card's height at a width, sized for the longest name it shows so a row of cards lines up.
-    static func height(for traits: UITraitCollection) -> CGFloat {
+    static func height(for traits: UITraitCollection, withButton: Bool) -> CGFloat {
         let icon = UIFont.preferredFont(forTextStyle: .largeTitle, compatibleWith: traits).lineHeight
         let name = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: traits).lineHeight
             * CGFloat(nameLines(for: traits))
         let status = max(UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits).lineHeight, spinnerSize)
         let chip = status + chipInsets.top + chipInsets.bottom
         // A few points spare so rounding in the symbol and label sizes never squeezes the name
-        return ceil(padding * 2 + icon + gap + name + gap + chip + Theme.Space.small)
+        var height = padding * 2 + icon + gap + name + gap + chip + Theme.Space.small
+        if withButton {
+            let title = UIFont.preferredFont(forTextStyle: .subheadline, compatibleWith: traits).lineHeight
+            // The button's own insets are about 7 points above and below its title
+            height += gap + max(Theme.minimumTarget, title + 14)
+        }
+        return ceil(height)
     }
 }

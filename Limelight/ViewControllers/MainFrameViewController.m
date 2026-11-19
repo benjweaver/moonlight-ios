@@ -656,9 +656,19 @@ static NSMutableSet* hostList;
     NSMutableArray<UIMenuElement*>* help = [NSMutableArray array];
 
     if (host.state == StateOnline && host.pairState == PairStatePaired) {
-        [primary addObject:[UIAction actionWithTitle:@"Open" image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil handler:^(__kindof UIAction* action) {
+        // Both ways in, the one a tap does first
+        UIAction* apps = [UIAction actionWithTitle:@"Show Apps" image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil handler:^(__kindof UIAction* action) {
             [self hostClicked:host view:view];
-        }]];
+        }];
+        UIAction* desktop = [UIAction actionWithTitle:@"Connect to Desktop" image:[UIImage systemImageNamed:@"display"] identifier:nil handler:^(__kindof UIAction* action) {
+            [self connectToDesktopOfHost:host view:view];
+        }];
+        if (HostCardActions.tapActionIsDesktop) {
+            [primary addObjectsFromArray:@[desktop, apps]];
+        }
+        else {
+            [primary addObjectsFromArray:@[apps, desktop]];
+        }
         [primary addObject:[UIAction actionWithTitle:@"View All Apps" image:[UIImage systemImageNamed:@"eye"] identifier:nil handler:^(__kindof UIAction* action) {
             [self showAllAppsForHost:host view:view];
         }]];
@@ -741,6 +751,109 @@ static NSMutableSet* hostList;
     sheet.popoverPresentationController.sourceView = view;
     sheet.popoverPresentationController.sourceRect = view.bounds;
     [[self activeViewController] presentViewController:sheet animated:YES completion:nil];
+}
+
+#pragma mark - Connecting to a computer's desktop
+
+// A computer's desktop is its app named Desktop, which Sunshine sets up by default
+- (TemporaryApp*)desktopAppForHost:(TemporaryHost*)host {
+    for (TemporaryApp* app in host.appList) {
+        NSString* name = [app.name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name != nil && [name caseInsensitiveCompare:@"Desktop"] == NSOrderedSame) {
+            return app;
+        }
+    }
+    return nil;
+}
+
+// Streams the computer's desktop without opening its apps. Leaving the stream comes back here,
+// because the navigation stack returns to the screen a stream was started from. This doesn't
+// select the computer (_selectedHost), so coming back doesn't open its apps either.
+- (void)connectToDesktopOfHost:(TemporaryHost*)host view:(UIView*)view {
+    if (host.state != StateOnline || host.pairState != PairStatePaired) {
+        // Pairing, waking, and waiting for a computer's state work as a tap always has
+        [self hostClicked:host view:view];
+        return;
+    }
+
+    TemporaryApp* desktop = [self desktopAppForHost:host];
+    if (desktop != nil) {
+        [self startDesktop:desktop view:view];
+        return;
+    }
+
+    // The list isn't loaded yet, or it was saved before the computer had a Desktop app: ask for it
+    [self disableNavigation];
+    [self showLoadingFrameWithText:[NSString stringWithFormat:@"Connecting to %@…", host.name] completion:^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            AppListResponse* appListResp = nil;
+            NSSet* sampleList = nil;
+            if (ML_SAMPLE_DATA) {
+#if DEBUG
+                // Sample computers take a moment, as a real one would, then answer from memory
+                sleep(1);
+                sampleList = [self sampleAppListForHost:host];
+#endif
+            }
+            else {
+                // Exempt this host from discovery while handling the applist query
+                [self->_discMan pauseDiscoveryForHost:host];
+                appListResp = [ConnectionHelper getAppListForHost:host];
+                [self->_discMan resumeDiscoveryForHost:host];
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (sampleList != nil) {
+                    host.appList = sampleList;
+                }
+                else if (appListResp == nil || ![appListResp isStatusOk] || [appListResp getAppList] == nil) {
+                    Log(LOG_W, @"Failed to get applist for the desktop: %@", appListResp.statusMessage);
+                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Couldn't connect to %@", host.name]
+                                                                                   message:appListResp.statusMessage
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [Utils addHelpOptionToDialog:alert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [self hideLoadingFrame:^{
+                        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+                    }];
+                    return;
+                }
+                else {
+                    [self updateApplist:[appListResp getAppList] forHost:host];
+                }
+
+                TemporaryApp* found = [self desktopAppForHost:host];
+                [self hideLoadingFrame:^{
+                    if (found != nil) {
+                        [self startDesktop:found view:view];
+                    }
+                    else {
+                        [self showNoDesktopForHost:host view:view];
+                    }
+                }];
+            });
+        });
+    }];
+}
+
+// Starts the desktop by the rules the app grid uses: resume it if it's running, and ask first if
+// another app is running
+- (void)startDesktop:(TemporaryApp*)desktop view:(UIView*)view {
+    Log(LOG_I, @"Connecting to the desktop of %@", desktop.host.name);
+    [self appClicked:desktop view:view];
+}
+
+- (void)showNoDesktopForHost:(TemporaryHost*)host view:(UIView*)view {
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ has no desktop to connect to", host.name]
+                                                                   message:@"Moonlight connects to a computer's desktop through its app named Desktop, and this computer doesn't share one. Add it in Sunshine, or choose one of the apps it does share."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertAction* apps = [UIAlertAction actionWithTitle:@"Show Apps" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+        [self hostClicked:host view:view];
+    }];
+    [alert addAction:apps];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    alert.preferredAction = apps;
+    [[self activeViewController] presentViewController:alert animated:YES completion:nil];
 }
 #endif
 
@@ -1414,7 +1527,23 @@ static NSMutableSet* hostList;
 #pragma mark - HostsGridDelegate
 
 - (void)hostsGrid:(HostsGrid *)grid didSelectHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
-    [self hostClicked:host view:sourceView];
+    // Only an online, paired computer can go straight to its desktop; the rest pair, wake, or
+    // wait for their state as before
+    if (HostCardActions.tapActionIsDesktop && host.state == StateOnline && host.pairState == PairStatePaired) {
+        [self connectToDesktopOfHost:host view:sourceView];
+    }
+    else {
+        [self hostClicked:host view:sourceView];
+    }
+}
+
+- (void)hostsGrid:(HostsGrid *)grid didChooseAction:(HostCardAction)action forHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
+    if (action == HostCardActionDesktop) {
+        [self connectToDesktopOfHost:host view:sourceView];
+    }
+    else {
+        [self hostClicked:host view:sourceView];
+    }
 }
 
 - (UIMenu *)hostsGrid:(HostsGrid *)grid menuForHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
