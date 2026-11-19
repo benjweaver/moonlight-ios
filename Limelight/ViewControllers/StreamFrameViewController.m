@@ -50,6 +50,8 @@
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
+    UIStackView *_hostButtons;
+    dispatch_queue_t _shortcutQueue;
 #endif
 }
 
@@ -211,6 +213,121 @@
     [self.view addSubview:_spinner];
     [self.view addSubview:_tipLabel];
 }
+
+#if !TARGET_OS_TV
+// Windows key codes, which the host maps to its own keys (Command and Option on a Mac)
+#define VK_F2 0x71
+#define VK_D 0x44
+#define VK_LWIN 0x5B
+#define VK_LCONTROL 0xA2
+#define VK_LMENU 0xA4
+
+#define HOST_BUTTON_SIZE 44.0
+#define HOST_BUTTON_MARGIN 8.0
+
+- (UIButton*)hostButtonWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action {
+    UIButtonConfiguration* config = [UIButtonConfiguration plainButtonConfiguration];
+    config.image = [UIImage systemImageNamed:symbol
+                           withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
+    // Light gray on the black bar: about 10:1 contrast
+    config.baseForegroundColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    UIButton* button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.accessibilityLabel = label;
+    button.showsLargeContentViewer = YES;
+    button.largeContentTitle = label;
+    [NSLayoutConstraint activateConstraints:@[
+        [button.widthAnchor constraintEqualToConstant:HOST_BUTTON_SIZE],
+        [button.heightAnchor constraintEqualToConstant:HOST_BUTTON_SIZE],
+    ]];
+    return button;
+}
+
+// A touchscreen can't bring up the host's hidden Dock or menu bar (macOS has no touch gesture for
+// either), so these buttons sit in the black bars beside the picture and send the host's own
+// keyboard shortcuts for them.
+- (void)addHostButtons {
+    if (_hostButtons != nil) {
+        return;
+    }
+    _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
+    _hostButtons = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self hostButtonWithSymbol:@"menubar.rectangle" label:@"Menu Bar" action:@selector(hostMenuBarPressed)],
+        [self hostButtonWithSymbol:@"dock.rectangle" label:@"Show or Hide Dock" action:@selector(hostDockPressed)],
+    ]];
+    _hostButtons.spacing = HOST_BUTTON_MARGIN;
+    _hostButtons.alignment = UIStackViewAlignmentCenter;
+    [_hostButtons addInteraction:[[UILargeContentViewerInteraction alloc] init]];
+    [self.view addSubview:_hostButtons];
+    [self layoutHostButtons];
+}
+
+// Puts the buttons in a black bar beside or below the picture, or hides them when the picture
+// fills the screen and there is no unused space.
+- (void)layoutHostButtons {
+    if (_hostButtons == nil) {
+        return;
+    }
+    CGRect bounds = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGSize video = [_streamView getVideoAreaSize];
+    CGFloat sideBar = (bounds.size.width - video.width) / 2;
+    CGFloat bottomBar = (bounds.size.height - video.height) / 2;
+    CGFloat needed = HOST_BUTTON_SIZE + HOST_BUTTON_MARGIN;
+    CGFloat count = _hostButtons.arrangedSubviews.count;
+    CGFloat length = count * HOST_BUTTON_SIZE + (count - 1) * HOST_BUTTON_MARGIN;
+    
+    if (sideBar >= needed) {
+        // The trailing bar, at the bottom: clear of the Dynamic Island, which sits mid-height
+        _hostButtons.axis = UILayoutConstraintAxisVertical;
+        _hostButtons.frame = CGRectMake(CGRectGetMaxX(bounds) - sideBar + (sideBar - HOST_BUTTON_SIZE) / 2,
+                                        CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_BUTTON_MARGIN) - length,
+                                        HOST_BUTTON_SIZE, length);
+        _hostButtons.hidden = NO;
+    }
+    else if (bottomBar - safe.bottom >= needed) {
+        _hostButtons.axis = UILayoutConstraintAxisHorizontal;
+        _hostButtons.frame = CGRectMake(CGRectGetMaxX(bounds) - MAX(safe.right, HOST_BUTTON_MARGIN) - length,
+                                        CGRectGetMaxY(bounds) - bottomBar + (bottomBar - safe.bottom - HOST_BUTTON_SIZE) / 2,
+                                        length, HOST_BUTTON_SIZE);
+        _hostButtons.hidden = NO;
+    }
+    else {
+        _hostButtons.hidden = YES;
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutHostButtons];
+}
+
+// Presses the modifiers, taps the key, and releases them, off the main thread
+- (void)sendHostShortcut:(short)key modifiers:(NSArray<NSNumber*>*)modifiers {
+    dispatch_async(_shortcutQueue, ^{
+        for (NSNumber* modifier in modifiers) {
+            LiSendKeyboardEvent(modifier.shortValue, KEY_ACTION_DOWN, 0);
+        }
+        usleep(20 * 1000);
+        LiSendKeyboardEvent(key, KEY_ACTION_DOWN, 0);
+        usleep(50 * 1000);
+        LiSendKeyboardEvent(key, KEY_ACTION_UP, 0);
+        for (NSNumber* modifier in modifiers.reverseObjectEnumerator) {
+            LiSendKeyboardEvent(modifier.shortValue, KEY_ACTION_UP, 0);
+        }
+    });
+}
+
+- (void)hostDockPressed {
+    // Option-Command-D: Turn Dock Hiding On/Off
+    [self sendHostShortcut:VK_D modifiers:@[@(VK_LMENU), @(VK_LWIN)]];
+}
+
+- (void)hostMenuBarPressed {
+    // Control-F2: Move focus to the menu bar, which also shows it in a full-screen app
+    [self sendHostShortcut:VK_F2 modifiers:@[@(VK_LCONTROL)]];
+}
+#endif
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return _streamView;
@@ -392,6 +509,9 @@
             self->_scrollView.panGestureRecognizer.enabled = NO;
             self->_scrollView.pinchGestureRecognizer.enabled = NO;
             self->_scrollView.delaysContentTouches = NO;
+        }
+        if ([self->_streamView isNativeTouchActive]) {
+            [self addHostButtons];
         }
 #endif
         

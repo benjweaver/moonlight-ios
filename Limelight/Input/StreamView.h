@@ -33,6 +33,7 @@
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
 - (BOOL) isNativeTouchActive;
+- (CGSize) getVideoAreaSize;
 - (void) cancelAllNativeTouches;
 #endif
 
