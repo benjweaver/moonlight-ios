@@ -946,7 +946,11 @@ static NSMutableSet* hostList;
             });
         }];
     }];
+#if !TARGET_OS_TV
+    // tvOS edits the text on its own keyboard screen and may not report each change, so Add
+    // stays on there (an empty address is ignored)
     addAction.enabled = NO;
+#endif
     [alertController addAction:addAction];
     alertController.preferredAction = addAction;
     [alertController addTextFieldWithConfigurationHandler:^(UITextField* textField) {
