@@ -31,6 +31,14 @@
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
 
+#if DEBUG && !TARGET_OS_TV
+@interface StreamFrameViewController ()
+// Set by the debug-only preview (-MLStreamPreview <state>): shows the screen in that state
+// without connecting to a computer
+@property (nonatomic, copy) NSString* previewState;
+@end
+#endif
+
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
     StreamManager *_streamMan;
@@ -40,10 +48,18 @@
     UITapGestureRecognizer *_menuTapGestureRecognizer;
     UITapGestureRecognizer *_menuDoubleTapGestureRecognizer;
     UITapGestureRecognizer *_playPauseTapGestureRecognizer;
+#if TARGET_OS_TV
     UITextView *_overlayView;
     UILabel *_stageLabel;
     UILabel *_tipLabel;
     UIActivityIndicatorView *_spinner;
+#else
+    StreamStatusController *_statusCard;  // Starting, and what went wrong; nil once the picture shows
+    StreamStatsPanel *_statsPanel;        // Statistics, or a slow-connection warning
+    StreamHintView *_hintView;
+    BOOL _shownHints;
+    BOOL _tornDown;
+#endif
     StreamView *_streamView;
     UIScrollView *_scrollView;
     BOOL _userIsInteracting;
@@ -56,6 +72,7 @@
     dispatch_queue_t _shortcutQueue;
     UIImpactFeedbackGenerator *_hostKeyFeedback;
     BOOL _managesStreamFrame;  // The picture was shrunk to leave a bar for the host keys
+    UIButton *_touchModeKey;
 #endif
 }
 
@@ -91,6 +108,14 @@
     
     _settings = [[[DataManager alloc] init] getSettings];
     
+#if DEBUG && !TARGET_OS_TV
+    if (self.previewState != nil) {
+        // The preview starts in Touchscreen mode unless asked for Touchpad, without saving either
+        _settings.absoluteTouchMode = ![[[NSUserDefaults standardUserDefaults] stringForKey:@"MLStreamPreviewTouch"] isEqualToString:@"touchpad"];
+    }
+#endif
+    
+#if TARGET_OS_TV
     _stageLabel = [[UILabel alloc] init];
     [_stageLabel setUserInteractionEnabled:NO];
     [_stageLabel setText:[NSString stringWithFormat:@"Starting %@...", self.streamConfig.appName]];
@@ -101,14 +126,16 @@
     
     _spinner = [[UIActivityIndicatorView alloc] init];
     [_spinner setUserInteractionEnabled:NO];
-#if TARGET_OS_TV
-    [_spinner setActivityIndicatorViewStyle:UIActivityIndicatorViewStyleWhiteLarge];
-#else
-    [_spinner setActivityIndicatorViewStyle:UIActivityIndicatorViewStyleWhite];
-#endif
+    [_spinner setActivityIndicatorViewStyle:UIActivityIndicatorViewStyleLarge];
+    _spinner.color = [UIColor whiteColor];
     [_spinner sizeToFit];
     [_spinner startAnimating];
     _spinner.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2 - _stageLabel.frame.size.height - _spinner.frame.size.height);
+#else
+    // The picture sits on black, and the starting card on a dark background
+    self.view.backgroundColor = [UIColor blackColor];
+    self.view.multipleTouchEnabled = YES;
+#endif
     
     _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
     _inactivityTimer = nil;
@@ -143,25 +170,28 @@
     [self.view addGestureRecognizer:_exitSwipeRecognizer];
 #endif
     
+#if TARGET_OS_TV
     _tipLabel = [[UILabel alloc] init];
     [_tipLabel setUserInteractionEnabled:NO];
     
-#if TARGET_OS_TV
     [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
-#else
-    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
-#endif
     
     [_tipLabel sizeToFit];
     _tipLabel.textColor = [UIColor whiteColor];
     _tipLabel.textAlignment = NSTextAlignmentCenter;
     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
+#endif
     
-    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
-                                            renderView:_streamView
-                                   connectionCallbacks:self];
-    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-    [opQueue addOperation:_streamMan];
+#if DEBUG && !TARGET_OS_TV
+    if (self.previewState == nil)
+#endif
+    {
+        _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+                                                renderView:_streamView
+                                       connectionCallbacks:self];
+        NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+        [opQueue addOperation:_streamMan];
+    }
     
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
@@ -213,9 +243,27 @@
         [self.view addSubview:_streamView];
     }
     
+#if TARGET_OS_TV
     [self.view addSubview:_stageLabel];
     [self.view addSubview:_spinner];
     [self.view addSubview:_tipLabel];
+#else
+    // Above the picture, below the host keys and the card
+    _statsPanel = [[StreamStatsPanel alloc] initWithFrame:CGRectZero];
+    [self.view addSubview:_statsPanel];
+    _hintView = [[StreamHintView alloc] initWithFrame:CGRectZero];
+    [self.view addSubview:_hintView];
+    [self showStatusCard];
+#endif
+    
+#if DEBUG && !TARGET_OS_TV
+    if (self.previewState != nil) {
+        // Once the screen is up, as a real stream's callbacks would be
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyPreviewState];
+        });
+    }
+#endif
 }
 
 #if !TARGET_OS_TV
@@ -235,7 +283,7 @@
 #define VK_LCONTROL 0xA2
 
 #define HOST_KEY_SIZE 44.0
-#define HOST_KEY_GAP 8.0
+#define HOST_KEY_GAP 6.0   // Eight keys fit one bar of a phone on its side: 8 x 44 + 7 x 6 = 394 of 403 points
 #define HOST_KEY_ISLAND_REACH 70.0  // Half the Dynamic Island's length along the edge, with a margin
 #define HOST_KEY_BAR (HOST_KEY_SIZE + HOST_KEY_GAP)
 
@@ -245,10 +293,15 @@
 #define HOST_KEYS_BOTTOM @"bottom"     // In a bar kept free along the bottom
 #define HOST_KEYS_SIDE @"side"         // In a bar kept free down the trailing side
 
+// The Touch Mode key shows the mode it's in
+#define TOUCHSCREEN_SYMBOL @"hand.point.up.left"
+#define TOUCHPAD_SYMBOL @"rectangle.and.hand.point.up.left"
+
 - (BOOL)hostHasKeys {
-    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys
+    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys.
+    // Both touch modes get them: the Touch Mode key is the way back from either one.
     NSString* platform = _streamConfig.hostPlatform;
-    return _settings.absoluteTouchMode && ([platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"]);
+    return [platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"];
 }
 
 - (NSString*)hostKeysPlacement {
@@ -311,13 +364,29 @@
 
 - (UIMenu*)hostKeysPlacementMenu {
     NSString* current = [self hostKeysPlacement];
+    __weak StreamFrameViewController* weakSelf = self;
+    
+    // The touch modes come first, so switching is in reach even when the Touch Mode key isn't
+    BOOL absolute = [_streamView isAbsoluteTouchMode];
+    UIAction* touchscreen = [UIAction actionWithTitle:@"Touchscreen" image:[UIImage systemImageNamed:TOUCHSCREEN_SYMBOL]
+                                           identifier:nil handler:^(UIAction* chosen) {
+        [weakSelf setAbsoluteTouchMode:YES];
+    }];
+    touchscreen.state = absolute ? UIMenuElementStateOn : UIMenuElementStateOff;
+    UIAction* touchpad = [UIAction actionWithTitle:@"Touchpad" image:[UIImage systemImageNamed:TOUCHPAD_SYMBOL]
+                                        identifier:nil handler:^(UIAction* chosen) {
+        [weakSelf setAbsoluteTouchMode:NO];
+    }];
+    touchpad.state = absolute ? UIMenuElementStateOff : UIMenuElementStateOn;
+    UIMenu* modes = [UIMenu menuWithTitle:@"Touch Mode" image:nil identifier:nil
+                                  options:UIMenuOptionsDisplayInline children:@[touchscreen, touchpad]];
+    
     NSMutableArray<UIAction*>* choices = [NSMutableArray array];
     NSArray<NSArray<NSString*>*>* options = @[
         @[HOST_KEYS_IN_BARS, @"In the Black Bars", @"rectangle.center.inset.filled"],
         @[HOST_KEYS_BOTTOM, @"Bar Along the Bottom", @"rectangle.bottomthird.inset.filled"],
         @[HOST_KEYS_SIDE, @"Bar Down the Side", @"rectangle.righthalf.inset.filled"],
     ];
-    __weak StreamFrameViewController* weakSelf = self;
     for (NSArray<NSString*>* option in options) {
         UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
                                              handler:^(UIAction* chosen) {
@@ -327,15 +396,97 @@
         action.state = [option[0] isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
         [choices addObject:action];
     }
-    return [UIMenu menuWithTitle:@"Host Keys" children:choices];
+    UIMenu* placements = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                       options:UIMenuOptionsDisplayInline children:choices];
+    return [UIMenu menuWithTitle:@"Host Keys" children:@[modes, placements]];
 }
 
-- (void)hostKeysPlacementChanged {
+- (void)refreshHostKeyMenus {
     UIMenu* menu = [self hostKeysPlacementMenu];
     for (UIButton* key in [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys]) {
         key.menu = menu;
     }
+}
+
+- (void)hostKeysPlacementChanged {
+    [self refreshHostKeyMenus];
     [self applyHostKeysPlacement];
+}
+
+- (void)touchModeKeyPressed {
+    [self setAbsoluteTouchMode:![_streamView isAbsoluteTouchMode]];
+}
+
+// Switches between Touchscreen and Touchpad without leaving the stream, and saves the choice so
+// the next stream starts the same way
+- (void)setAbsoluteTouchMode:(BOOL)absolute {
+    if (absolute == [_streamView isAbsoluteTouchMode]) {
+        return;
+    }
+    [_streamView setAbsoluteTouchMode:absolute];
+    _settings.absoluteTouchMode = absolute;
+    [self updateScrollGestures];
+    [self updateTouchModeKey];
+    [self refreshHostKeyMenus];
+#if DEBUG
+    if (self.previewState != nil) {
+        return;  // The preview leaves the saved settings alone
+    }
+#endif
+    [self saveTouchMode:absolute];
+}
+
+// Writes the stored settings back unchanged except for the touch mode
+- (void)saveTouchMode:(BOOL)absolute {
+    DataManager* dataMan = [[DataManager alloc] init];
+    TemporarySettings* saved = [dataMan getSettings];
+    [dataMan saveSettingsWithBitrate:[saved.bitrate integerValue]
+                           framerate:[saved.framerate integerValue]
+                              height:[saved.height integerValue]
+                               width:[saved.width integerValue]
+                         audioConfig:[saved.audioConfig integerValue]
+                    onscreenControls:[saved.onscreenControls integerValue]
+                       optimizeGames:saved.optimizeGames
+                     multiController:saved.multiController
+                     swapABXYButtons:saved.swapABXYButtons
+                           audioOnPC:saved.playAudioOnPC
+                      preferredCodec:saved.preferredCodec
+                      useFramePacing:saved.useFramePacing
+                           enableHdr:saved.enableHdr
+                      btMouseSupport:saved.btMouseSupport
+                   absoluteTouchMode:absolute
+                        statsOverlay:saved.statsOverlay
+                         pencilAsPen:saved.pencilAsPen
+                       swipeGestures:saved.swipeGestures];
+}
+
+// Zooming and panning the picture (absolute mode only) take their own touches, so they're off
+// whenever touches go to the host natively, and in Touchpad mode, where every finger moves the
+// pointer
+- (void)updateScrollGestures {
+    if (_scrollView == nil) {
+        return;
+    }
+    BOOL allow = [_streamView isAbsoluteTouchMode] && ![_streamView isNativeTouchActive];
+    _scrollView.panGestureRecognizer.enabled = allow;
+    _scrollView.pinchGestureRecognizer.enabled = allow;
+    _scrollView.delaysContentTouches = allow;
+    if (!allow && _scrollView.zoomScale != 1.0) {
+        [_scrollView setZoomScale:1.0 animated:YES];
+    }
+}
+
+- (void)updateTouchModeKey {
+    if (_touchModeKey == nil) {
+        return;
+    }
+    BOOL absolute = [_streamView isAbsoluteTouchMode];
+    UIButtonConfiguration* config = _touchModeKey.configuration;
+    config.image = [UIImage systemImageNamed:absolute ? TOUCHSCREEN_SYMBOL : TOUCHPAD_SYMBOL
+                           withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
+    _touchModeKey.configuration = config;
+    _touchModeKey.accessibilityValue = absolute ? @"Touchscreen" : @"Touchpad";
+    _touchModeKey.largeContentImage = config.image;
 }
 
 - (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers {
@@ -380,12 +531,14 @@
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
     _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)];
+    _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed)];
+    [self updateTouchModeKey];
     NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
     NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
     UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[]];
     if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
-        // System keys under the left thumb, most used nearest it. Nine keys in all: a phone on its
-        // side fits seven in one bar and two below the Dynamic Island in the other.
+        // System keys under the left thumb, most used nearest it. Ten keys in all: a phone on its
+        // side fits eight in one bar and two below the Dynamic Island in the other.
         _leftHostKeys = @[
             // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
             // apps. The focus highlights an icon; Escape puts the Dock away again.
@@ -394,6 +547,7 @@
             // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
             [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control],
             keyboard,
+            _touchModeKey,
             [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control],
             [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command],
         ];
@@ -410,6 +564,7 @@
             [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[]],
             [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command],
             keyboard,
+            _touchModeKey,
             [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command],
             [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command],
         ];
@@ -526,6 +681,37 @@
     [super viewDidLayoutSubviews];
     // Before the stream starts too, so the video layer is created at its final size
     [self applyHostKeysPlacement];
+#if DEBUG
+    [self layoutPreviewPicture];
+#endif
+    [self layoutOverlays];
+}
+
+// The part of the picture inside the safe area, where the overlays go. The host keys are always
+// outside the picture (in its black bars or in a bar it was shrunk to leave), so this keeps
+// clear of them too.
+- (CGRect)overlayArea {
+    CGRect safe = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
+    CGSize video = [_streamView getVideoAreaSize];
+    CGRect picture = CGRectMake(CGRectGetMidX(_streamView.bounds) - video.width / 2,
+                                CGRectGetMidY(_streamView.bounds) - video.height / 2,
+                                video.width, video.height);
+    CGRect area = CGRectIntersection(safe, [_streamView convertRect:picture toView:self.view]);
+    if (CGRectIsNull(area) || area.size.width < 240 || area.size.height < 120) {
+        area = safe;
+    }
+    return CGRectInset(area, 12, 12);
+}
+
+- (void)layoutOverlays {
+    CGRect area = [self overlayArea];
+    // Statistics sit in the leading corner; a connection warning is centered, as before
+    [_statsPanel placeIn:area centered:_statsUpdateTimer == nil];
+    [_hintView placeIn:area];
+}
+
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    [self layoutOverlays];
 }
 
 - (void)hostKeyTouched {
@@ -561,6 +747,19 @@
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     // Only cleanup when we're being destroyed
     if (parent == nil) {
+        [self tearDownStream];
+    }
+}
+
+- (void)tearDownStream {
+#if !TARGET_OS_TV
+    // Leaving from a navigation stack or from a modal presentation can both get here
+    if (_tornDown) {
+        return;
+    }
+    _tornDown = YES;
+#endif
+    {
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
@@ -605,6 +804,16 @@
 }
 
 - (void)updateOverlayText:(NSString*)text {
+#if !TARGET_OS_TV
+    if (text != nil) {
+        // Without the statistics timer, the only text here is a connection warning
+        [_statsPanel showWithText:text warning:_statsUpdateTimer == nil];
+        [self layoutOverlays];
+    }
+    else {
+        [_statsPanel hide];
+    }
+#else
     if (_overlayView == nil) {
         _overlayView = [[UITextView alloc] init];
 #if !TARGET_OS_TV
@@ -646,6 +855,7 @@
     else {
         [_overlayView setHidden:YES];
     }
+#endif
 }
 
 - (void) returnToMainFrame {
@@ -659,8 +869,123 @@
     [_statsUpdateTimer invalidate];
     _statsUpdateTimer = nil;
     
+#if !TARGET_OS_TV
+    if (self.navigationController == nil && self.presentingViewController != nil) {
+        // Presented on its own rather than pushed: there's no stack to pop
+        [self tearDownStream];
+        [self.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+#endif
     [self.navigationController popToRootViewControllerAnimated:YES];
 }
+
+#if !TARGET_OS_TV
+// Starts the same app again on a fresh stream screen, in this one's place, so everything is set
+// up exactly as on the first try
+- (void)retryStream {
+    Log(LOG_I, @"Retrying the stream");
+    [_streamView cancelAllNativeTouches];
+    [self updatePreferredDisplayMode:NO];
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    
+    StreamFrameViewController* fresh = [[StreamFrameViewController alloc] init];
+    fresh.streamConfig = self.streamConfig;
+#if DEBUG
+    fresh.previewState = self.previewState == nil ? nil : @"starting";
+#endif
+    UINavigationController* navigation = self.navigationController;
+    if (navigation != nil && [navigation.viewControllers containsObject:self]) {
+        NSMutableArray<UIViewController*>* stack = [navigation.viewControllers mutableCopy];
+        stack[[stack indexOfObject:self]] = fresh;
+        // Taking this screen off the stack tears its stream down (willMoveToParentViewController)
+        [navigation setViewControllers:stack animated:NO];
+    }
+    else if (self.presentingViewController != nil) {
+        UIViewController* presenter = self.presentingViewController;
+        [self tearDownStream];
+        fresh.modalPresentationStyle = UIModalPresentationFullScreen;
+        [presenter dismissViewControllerAnimated:NO completion:^{
+            [presenter presentViewController:fresh animated:NO completion:nil];
+        }];
+    }
+}
+
+- (void)showStatusCard {
+    if (_statusCard != nil) {
+        [self.view bringSubviewToFront:_statusCard.viewController.view];
+        return;
+    }
+    _statusCard = [[StreamStatusController alloc] initWithAppName:self.streamConfig.appName ?: @""];
+    __weak StreamFrameViewController* weakSelf = self;
+    _statusCard.onClose = ^{
+        [weakSelf returnToMainFrame];
+    };
+    _statusCard.onRetry = ^{
+        [weakSelf retryStream];
+    };
+    _statusCard.onHelp = ^{
+        [Utils launchUrl:@"https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting"];
+    };
+    
+    UIViewController* card = _statusCard.viewController;
+    [self addChildViewController:card];
+    card.view.frame = self.view.bounds;
+    card.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:card.view];
+    [card didMoveToParentViewController:self];
+}
+
+// Fades the starting card away once the picture shows, unless it's showing a failure
+- (void)dismissStatusCard {
+    if (_statusCard == nil || _statusCard.isShowingFailure) {
+        return;
+    }
+    UIViewController* card = _statusCard.viewController;
+    _statusCard = nil;
+    [card willMoveToParentViewController:nil];
+    [UIView animateWithDuration:0.3 animations:^{
+        card.view.alpha = 0;
+    } completion:^(BOOL finished) {
+        [card.view removeFromSuperview];
+        [card removeFromParentViewController];
+    }];
+}
+
+- (void)showStage:(NSString*)stage {
+    [self showStatusCard];
+    [_statusCard showStage:stage];
+}
+
+- (void)showFailureWithTitle:(NSString*)title message:(NSString*)message canRetry:(BOOL)canRetry {
+    [_hintView hide];
+    [self showStatusCard];
+    [_statusCard showFailureWithTitle:title message:message canRetry:canRetry];
+}
+
+- (void)showHints {
+    if (_shownHints) {
+        return;
+    }
+    _shownHints = YES;
+    [_hintView showWithHints:@[@"Swipe in from the left edge to end the stream",
+                               @"Tap with three fingers to show the keyboard"]
+                     symbols:@[@"hand.draw", @"keyboard"]];
+}
+#else
+// The Apple TV keeps its alert: it has no browser for the help link, and focus moves to the alert
+- (void)showFailureWithTitle:(NSString*)title message:(NSString*)message canRetry:(BOOL)canRetry {
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [Utils addHelpOptionToDialog:alert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+        [self returnToMainFrame];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+#endif
 
 // This will fire if the user opens control center or gets a low battery message
 - (void)applicationWillResignActive:(NSNotification *)notification {
@@ -721,22 +1046,26 @@
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
+#if TARGET_OS_TV
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;
         self->_tipLabel.hidden = YES;
+#else
+        // The card stays until the first frame of video replaces it
+        [self showStage:@"Waiting for the picture…"];
+#endif
         
         [self->_streamView showOnScreenControls];
         
 #if !TARGET_OS_TV
         // Native multi-touch needs the raw touches, so the zoom and pan gestures have to go
-        if (self->_scrollView != nil && [self->_streamView isNativeTouchActive]) {
-            self->_scrollView.panGestureRecognizer.enabled = NO;
-            self->_scrollView.pinchGestureRecognizer.enabled = NO;
-            self->_scrollView.delaysContentTouches = NO;
-        }
-        if ([self->_streamView isNativeTouchActive]) {
+        [self updateScrollGestures];
+        // In either touch mode, for a host that says what system it runs
+        if ([self hostHasKeys]) {
             [self addHostKeys];
+            // The keys are added on top; keep the card above them until the picture shows
+            [self showStatusCard];
         }
 #endif
         
@@ -759,88 +1088,96 @@
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
     
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Allow the display to go to sleep now
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
-        NSString* title;
-        NSString* message;
-        
-        if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-            title = @"Connection Error";
-            message = @"Your device's network connection is blocking Moonlight. Streaming may not work while connected to this network.";
-        }
-        else {
-            switch (errorCode) {
-                case ML_ERROR_GRACEFUL_TERMINATION:
-                    [self returnToMainFrame];
-                    return;
-                    
-                case ML_ERROR_NO_VIDEO_TRAFFIC:
-                    title = @"Connection Error";
-                    message = @"No video received from host.";
-                    if (portFlags != 0) {
-                        char failingPorts[256];
-                        LiStringifyPortFlags(portFlags, "\n", failingPorts, sizeof(failingPorts));
-                        message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
-                    }
-                    break;
-                    
-                case ML_ERROR_NO_VIDEO_FRAME:
-                    title = @"Connection Error";
-                    message = @"Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection.";
-                    break;
-                    
-                case ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
-                case ML_ERROR_PROTECTED_CONTENT:
-                    title = @"Connection Error";
-                    message = @"Something went wrong on your host PC when starting the stream.\n\nMake sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC.\n\nIf the issue persists, try reinstalling your GPU drivers and GeForce Experience.";
-                    break;
-                    
-                case ML_ERROR_FRAME_CONVERSION:
-                    title = @"Connection Error";
-                    message = @"The host PC reported a fatal video encoding error.\n\nTry disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution.";
-                    break;
-                    
-                default:
-                {
-                    NSString* errorString;
-                    if (abs(errorCode) > 1000) {
-                        // We'll assume large errors are hex values
-                        errorString = [NSString stringWithFormat:@"%08X", (uint32_t)errorCode];
-                    }
-                    else {
-                        // Smaller values will just be printed as decimal (probably errno.h values)
-                        errorString = [NSString stringWithFormat:@"%d", errorCode];
-                    }
-                    
-                    title = @"Connection Terminated";
-                    message = [NSString stringWithFormat: @"The connection was terminated\n\nError code: %@", errorString];
-                    break;
-                }
-            }
-        }
-        
-        UIAlertController* conTermAlert = [UIAlertController alertControllerWithTitle:title
-                                                                              message:message
-                                                                       preferredStyle:UIAlertControllerStyleAlert];
-        [Utils addHelpOptionToDialog:conTermAlert];
-        [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [self returnToMainFrame];
-        }]];
-        [self presentViewController:conTermAlert animated:YES completion:nil];
+        [self showTerminationError:errorCode portFlags:portFlags portTestResults:portTestResults];
     });
 
     [_streamMan stopStream];
 }
 
+// What connectionTerminated shows, on the main thread
+- (void)showTerminationError:(int)errorCode portFlags:(unsigned int)portFlags portTestResults:(unsigned int)portTestResults {
+    // Allow the display to go to sleep now
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    
+    NSString* title;
+    NSString* message;
+    
+    if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
+        title = @"Connection Error";
+        message = @"Your device's network connection is blocking Moonlight. Streaming may not work while connected to this network.";
+    }
+    else {
+        switch (errorCode) {
+            case ML_ERROR_GRACEFUL_TERMINATION:
+                [self returnToMainFrame];
+                return;
+                
+            case ML_ERROR_NO_VIDEO_TRAFFIC:
+                title = @"Connection Error";
+                message = @"No video received from host.";
+                if (portFlags != 0) {
+                    char failingPorts[256];
+                    LiStringifyPortFlags(portFlags, "\n", failingPorts, sizeof(failingPorts));
+                    message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
+                }
+                break;
+                
+            case ML_ERROR_NO_VIDEO_FRAME:
+                title = @"Connection Error";
+                message = @"Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection.";
+                break;
+                
+            case ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
+            case ML_ERROR_PROTECTED_CONTENT:
+                title = @"Connection Error";
+                message = @"Something went wrong on your host PC when starting the stream.\n\nMake sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC.\n\nIf the issue persists, try reinstalling your GPU drivers and GeForce Experience.";
+                break;
+                
+            case ML_ERROR_FRAME_CONVERSION:
+                title = @"Connection Error";
+                message = @"The host PC reported a fatal video encoding error.\n\nTry disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution.";
+                break;
+                
+            default:
+            {
+                NSString* errorString;
+                if (abs(errorCode) > 1000) {
+                    // We'll assume large errors are hex values
+                    errorString = [NSString stringWithFormat:@"%08X", (uint32_t)errorCode];
+                }
+                else {
+                    // Smaller values will just be printed as decimal (probably errno.h values)
+                    errorString = [NSString stringWithFormat:@"%d", errorCode];
+                }
+                
+                title = @"Connection Terminated";
+                message = [NSString stringWithFormat: @"The connection was terminated\n\nError code: %@", errorString];
+                break;
+            }
+        }
+    }
+    
+#if !TARGET_OS_TV
+    // The statistics stop with the stream
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    [_statsPanel hide];
+#endif
+    [self showFailureWithTitle:title message:message canRetry:YES];
+}
+
 - (void) stageStarting:(const char*)stageName {
     Log(LOG_I, @"Starting %s", stageName);
     dispatch_async(dispatch_get_main_queue(), ^{
+#if TARGET_OS_TV
         NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
         NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
         [self->_stageLabel setText:titleCase];
         [self->_stageLabel sizeToFit];
         self->_stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self->_stageLabel.center.y);
+#else
+        [self showStage:[StreamStatusController describeStage:[NSString stringWithUTF8String:stageName]]];
+#endif
     });
 }
 
@@ -851,32 +1188,31 @@
     Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
     
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+    NSString* stage = [NSString stringWithUTF8String:stageName];
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Allow the display to go to sleep now
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
-        NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
-        if (portTestFlags != 0) {
-            char failingPorts[256];
-            LiStringifyPortFlags(portTestFlags, "\n", failingPorts, sizeof(failingPorts));
-            message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
-        }
-        if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-            message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
-        }
-        
-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
-                                                                       message:message
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [Utils addHelpOptionToDialog:alert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [self returnToMainFrame];
-        }]];
-        [self presentViewController:alert animated:YES completion:nil];
+        [self showStageFailure:stage error:errorCode portTestFlags:portTestFlags portTestResults:portTestResults];
     });
     
     [_streamMan stopStream];
+}
+
+// What stageFailed shows, on the main thread
+- (void)showStageFailure:(NSString*)stageName error:(int)errorCode portTestFlags:(int)portTestFlags portTestResults:(unsigned int)portTestResults {
+    // Allow the display to go to sleep now
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    
+    NSString* message = [NSString stringWithFormat:@"%@ failed with error %d", stageName, errorCode];
+    if (portTestFlags != 0) {
+        char failingPorts[256];
+        LiStringifyPortFlags(portTestFlags, "\n", failingPorts, sizeof(failingPorts));
+        message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
+    }
+    if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
+        message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
+    }
+    
+    [self showFailureWithTitle:@"Connection Failed" message:message canRetry:YES];
 }
 
 - (void) launchFailed:(NSString*)message {
@@ -886,14 +1222,10 @@
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
-                                                                       message:message
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [Utils addHelpOptionToDialog:alert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-            [self returnToMainFrame];
-        }]];
-        [self presentViewController:alert animated:YES completion:nil];
+        // Trying again can't help a computer that isn't paired or a GPU that can't encode over 4K
+        BOOL canRetry = ![message isEqualToString:@"Device not paired to PC"] &&
+                        ![message isEqualToString:@"Your host PC's GPU doesn't support streaming video resolutions over 4K."];
+        [self showFailureWithTitle:@"Connection Error" message:message canRetry:canRetry];
     });
 }
 
@@ -984,7 +1316,15 @@
 }
 
 - (void) videoContentShown {
+#if TARGET_OS_TV
     [_spinner stopAnimating];
+#else
+    // Called for every key frame; only the first one changes anything
+    [self dismissStatusCard];
+    if (_statusCard == nil) {
+        [self showHints];
+    }
+#endif
     [self.view setBackgroundColor:[UIColor blackColor]];
 }
 
@@ -1062,15 +1402,155 @@
     return NO;
 }
 
-- (BOOL)shouldAutorotate {
-    return YES;
-}
-
 - (BOOL)prefersPointerLocked {
     // Pointer lock breaks the UIKit mouse APIs, which is a problem because
     // GCMouse is horribly broken on iOS 14.0 for certain mice. Only lock
     // the cursor if there is a GCMouse present.
     return [GCMouse mice].count > 0;
+}
+#endif
+
+#if DEBUG && !TARGET_OS_TV
+#pragma mark - Preview (debug builds only)
+
+// Launch with -MLStreamPreview <state> to see this screen without a computer:
+//   starting   the starting card at a stage
+//   failed     the card after a stream ends with no video (an error that carries guidance)
+//   stagefail  the card after a stage of starting fails
+//   streaming  a stand-in picture with the statistics panel and the hints
+//   warning    the slow-connection warning in place of the statistics
+//   keyboard   streaming with the keyboard open and a modifier held
+//   switch     streaming, then a switch of touch mode two seconds in
+// -MLStreamPreviewHost macos or windows picks the host (and with it the host keys and the
+// keyboard bar's keys); the default is macos. -MLStreamPreviewTouch touchpad starts in Touchpad
+// mode rather than Touchscreen. The preview never saves a touch mode.
++ (void)load {
+    __block id observer = [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification* note) {
+        [[NSNotificationCenter defaultCenter] removeObserver:observer];
+        NSString* state = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLStreamPreview"];
+        if (state.length > 0) {
+            [self presentPreviewWhenReady:state attempts:40];
+        }
+    }];
+}
+
+// Waits for the first screen to be on screen and settled, then covers it
++ (void)presentPreviewWhenReady:(NSString*)state attempts:(int)attempts {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive &&
+                ((UIWindowScene*)scene).keyWindow.rootViewController.viewIfLoaded.window != nil &&
+                // Not over the computers screen's own loading overlay, whose dismissal would take the preview with it
+                ((UIWindowScene*)scene).keyWindow.rootViewController.presentedViewController == nil) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [self presentPreview:state inScene:(UIWindowScene*)scene];
+                });
+                return;
+            }
+        }
+        if (attempts > 0) {
+            [self presentPreviewWhenReady:state attempts:attempts - 1];
+        }
+    });
+}
+
++ (void)presentPreview:(NSString*)state inScene:(UIWindowScene*)scene {
+    UIViewController* top = scene.keyWindow.rootViewController;
+    while (top.presentedViewController != nil) {
+        top = top.presentedViewController;
+    }
+    NSString* host = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLStreamPreviewHost"] ?: @"macos";
+    
+    StreamConfiguration* config = [[StreamConfiguration alloc] init];
+    config.appName = @"Desktop";
+    config.width = 1920;
+    config.height = 1080;
+    config.frameRate = 60;
+    config.bitRate = 20000;
+    config.hostPlatform = host;
+    
+    StreamFrameViewController* stream = [[StreamFrameViewController alloc] init];
+    stream.streamConfig = config;
+    stream.previewState = state;
+    stream.modalPresentationStyle = UIModalPresentationFullScreen;
+    Log(LOG_I, @"Previewing the stream screen (%@) over %@", state, top);
+    [top presentViewController:stream animated:NO completion:nil];
+}
+
+- (void)applyPreviewState {
+    NSString* state = self.previewState;
+    // StreamView read the saved mode; the preview's own choice wins
+    [_streamView setAbsoluteTouchMode:_settings.absoluteTouchMode];
+    if ([state isEqualToString:@"starting"]) {
+        [self showStage:[StreamStatusController describeStage:@"RTSP handshake"]];
+        return;
+    }
+    if ([state isEqualToString:@"failed"]) {
+        [self showTerminationError:ML_ERROR_NO_VIDEO_TRAFFIC
+                         portFlags:LiGetPortFlagsFromTerminationErrorCode(ML_ERROR_NO_VIDEO_TRAFFIC)
+                   portTestResults:ML_TEST_RESULT_INCONCLUSIVE];
+        return;
+    }
+    if ([state isEqualToString:@"stagefail"]) {
+        [self showStageFailure:@"RTSP handshake" error:10060
+                 portTestFlags:LiGetPortFlagsFromStage(STAGE_RTSP_HANDSHAKE)
+               portTestResults:ML_TEST_RESULT_INCONCLUSIVE];
+        return;
+    }
+    
+    // Everything else streams: a stand-in picture, with the host keys where they'd be
+    CAGradientLayer* picture = [CAGradientLayer layer];
+    picture.name = @"MLPreviewPicture";
+    // Bright and busy on purpose, to check the overlays stay readable over any picture
+    picture.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.systemYellowColor.CGColor,
+                       (id)UIColor.systemTealColor.CGColor, (id)UIColor.whiteColor.CGColor];
+    picture.startPoint = CGPointMake(0, 0);
+    picture.endPoint = CGPointMake(1, 1);
+    [_streamView.layer addSublayer:picture];
+    [self updateScrollGestures];
+    [self addHostKeys];
+    [self videoContentShown];
+    
+    if ([state isEqualToString:@"switch"]) {
+        // Switch modes partway in, as the Touch Mode key does
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self touchModeKeyPressed];
+        });
+    }
+    
+    if ([state isEqualToString:@"warning"]) {
+        [self connectionStatusUpdate:CONN_STATUS_POOR];
+    }
+    else {
+        _statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(updatePreviewStats)
+                                                           userInfo:nil repeats:YES];
+        [self updatePreviewStats];
+    }
+    if ([state isEqualToString:@"keyboard"]) {
+        // Hold Command on a Mac host, the Windows key on a Windows host (the same key code)
+        // Once the presentation has settled, so the keyboard can take focus
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self->_streamView previewKeyboardHoldingKeyCode:0x5B];
+        });
+    }
+}
+
+- (void)updatePreviewStats {
+    static int tick;
+    tick++;
+    [self updateOverlayText:[NSString stringWithFormat:@"Video stream: 1920x1080 %.2f FPS (Codec: HEVC)\nFrames dropped by your network connection: 0.%02d%%\nAverage network latency: %d ms (variance: 1 ms)\nHost processing latency min/max/avg: 0.8/2.1/1.2 ms",
+                             59.9 + (tick % 3) * 0.04, tick % 17, 3 + tick % 2]];
+}
+
+- (void)layoutPreviewPicture {
+    CGSize video = [_streamView getVideoAreaSize];
+    for (CALayer* layer in _streamView.layer.sublayers) {
+        if ([layer.name isEqualToString:@"MLPreviewPicture"]) {
+            layer.frame = CGRectMake(CGRectGetMidX(_streamView.bounds) - video.width / 2,
+                                     CGRectGetMidY(_streamView.bounds) - video.height / 2,
+                                     video.width, video.height);
+        }
+    }
 }
 #endif
 

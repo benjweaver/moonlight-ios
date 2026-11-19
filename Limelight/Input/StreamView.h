@@ -36,6 +36,14 @@
 - (CGSize) getVideoAreaSize;
 - (void) toggleKeyboard;
 - (void) cancelAllNativeTouches;
+// Touchscreen (absolute) or Touchpad (relative), which can change while streaming
+- (BOOL) isAbsoluteTouchMode;
+- (void) setAbsoluteTouchMode:(BOOL)absolute;
+#endif
+
+#if DEBUG && !TARGET_OS_TV
+// Opens the keyboard and holds the bar's key with this key code, for the stream screen's preview
+- (void) previewKeyboardHoldingKeyCode:(short)keyCode;
 #endif
 
 @end
