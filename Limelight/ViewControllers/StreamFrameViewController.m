@@ -55,6 +55,7 @@
     NSArray<UIButton*> *_rightHostKeys;
     dispatch_queue_t _shortcutQueue;
     UIImpactFeedbackGenerator *_hostKeyFeedback;
+    BOOL _managesStreamFrame;  // The picture was shrunk to leave a bar for the host keys
 #endif
 }
 
@@ -236,6 +237,106 @@
 #define HOST_KEY_SIZE 44.0
 #define HOST_KEY_GAP 8.0
 #define HOST_KEY_ISLAND_REACH 70.0  // Half the Dynamic Island's length along the edge, with a margin
+#define HOST_KEY_BAR (HOST_KEY_SIZE + HOST_KEY_GAP)
+
+// Where the host keys go, kept in the user defaults
+#define HOST_KEYS_PLACEMENT_KEY @"hostKeysPlacement"
+#define HOST_KEYS_IN_BARS @"bars"      // In the black bars the picture leaves, if any
+#define HOST_KEYS_BOTTOM @"bottom"     // In a bar kept free along the bottom
+#define HOST_KEYS_SIDE @"side"         // In a bar kept free down the trailing side
+
+- (BOOL)hostHasKeys {
+    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys
+    NSString* platform = _streamConfig.hostPlatform;
+    return _settings.absoluteTouchMode && ([platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"]);
+}
+
+- (NSString*)hostKeysPlacement {
+    NSString* saved = [[NSUserDefaults standardUserDefaults] stringForKey:HOST_KEYS_PLACEMENT_KEY];
+    if ([@[HOST_KEYS_IN_BARS, HOST_KEYS_BOTTOM, HOST_KEYS_SIDE] containsObject:saved]) {
+        return saved;
+    }
+    // An iPad's picture usually fills its screen, so it gets a bar; a phone's leaves bars beside it
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? HOST_KEYS_BOTTOM : HOST_KEYS_IN_BARS;
+}
+
+// The edge of the screen kept free of the picture for the keys
+- (UIEdgeInsets)hostKeyBarInsets {
+    if (![self hostHasKeys]) {
+        return UIEdgeInsetsZero;
+    }
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    NSString* placement = [self hostKeysPlacement];
+    if ([placement isEqualToString:HOST_KEYS_BOTTOM]) {
+        return UIEdgeInsetsMake(0, 0, HOST_KEY_BAR + safe.bottom, 0);
+    }
+    if ([placement isEqualToString:HOST_KEYS_SIDE]) {
+        return UIEdgeInsetsMake(0, 0, 0, HOST_KEY_BAR + safe.right);
+    }
+    return UIEdgeInsetsZero;
+}
+
+// Sizes the video layer to the stream view, as the renderer does when it creates it
+- (void)layoutVideoLayer {
+    CGSize video = [_streamView getVideoAreaSize];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* layer in _streamView.layer.sublayers) {
+        if ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
+            layer.position = CGPointMake(CGRectGetMidX(_streamView.bounds), CGRectGetMidY(_streamView.bounds));
+            layer.bounds = CGRectMake(0, 0, video.width, video.height);
+        }
+    }
+    [CATransaction commit];
+}
+
+// Shrinks the picture to leave the keys' bar free, or gives the space back, then places the keys
+- (void)applyHostKeysPlacement {
+    UIEdgeInsets insets = [self hostKeyBarInsets];
+    BOOL reserve = !UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero);
+    if ((reserve || _managesStreamFrame) && (_scrollView == nil || _scrollView.zoomScale == 1.0)) {
+        _managesStreamFrame = reserve;
+        CGRect frame = UIEdgeInsetsInsetRect(self.view.bounds, insets);
+        if (_scrollView != nil) {
+            _scrollView.frame = frame;
+            _streamView.frame = CGRectMake(0, 0, frame.size.width, frame.size.height);
+        }
+        else {
+            _streamView.frame = frame;
+        }
+        [self layoutVideoLayer];
+    }
+    [self layoutHostKeys];
+}
+
+- (UIMenu*)hostKeysPlacementMenu {
+    NSString* current = [self hostKeysPlacement];
+    NSMutableArray<UIAction*>* choices = [NSMutableArray array];
+    NSArray<NSArray<NSString*>*>* options = @[
+        @[HOST_KEYS_IN_BARS, @"In the Black Bars", @"rectangle.center.inset.filled"],
+        @[HOST_KEYS_BOTTOM, @"Bar Along the Bottom", @"rectangle.bottomthird.inset.filled"],
+        @[HOST_KEYS_SIDE, @"Bar Down the Side", @"rectangle.righthalf.inset.filled"],
+    ];
+    __weak StreamFrameViewController* weakSelf = self;
+    for (NSArray<NSString*>* option in options) {
+        UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
+                                             handler:^(UIAction* chosen) {
+            [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:HOST_KEYS_PLACEMENT_KEY];
+            [weakSelf hostKeysPlacementChanged];
+        }];
+        action.state = [option[0] isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [choices addObject:action];
+    }
+    return [UIMenu menuWithTitle:@"Host Keys" children:choices];
+}
+
+- (void)hostKeysPlacementChanged {
+    UIMenu* menu = [self hostKeysPlacementMenu];
+    for (UIButton* key in [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys]) {
+        key.menu = menu;
+    }
+    [self applyHostKeysPlacement];
+}
 
 - (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers {
     UIButton* button = [self hostKeyWithSymbol:symbol label:label action:@selector(hostShortcutPressed:)];
@@ -262,6 +363,8 @@
     key.showsLargeContentViewer = YES;
     key.largeContentTitle = label;
     [key addInteraction:[[UILargeContentViewerInteraction alloc] init]];
+    // Touch and hold any key to choose where the keys go
+    key.menu = [self hostKeysPlacementMenu];
     key.hidden = YES;
     [self.view addSubview:key];
     return key;
@@ -271,9 +374,7 @@
 // either yet), and system shortcuts need a keyboard. So the black bars around the picture hold
 // keys for them, in two groups, one under each thumb.
 - (void)addHostKeys {
-    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys
-    NSString* platform = _streamConfig.hostPlatform;
-    if (_leftHostKeys != nil || !([platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"])) {
+    if (_leftHostKeys != nil || ![self hostHasKeys]) {
         return;
     }
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
@@ -319,7 +420,7 @@
             [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control],
         ];
     }
-    [self layoutHostKeys];
+    [self applyHostKeysPlacement];
 }
 
 // Stacks keys upward from the bottom of a side bar, as many as fit under `top`, and returns the
@@ -351,24 +452,43 @@
     }
 }
 
-// Puts the keys in the black bars beside or below the picture, or hides them when the picture
-// fills the screen and there is no unused space.
+// Puts the keys in their bar: one kept free along the bottom or down the side, or else the black
+// bars the picture leaves. With no free space they are hidden.
 - (void)layoutHostKeys {
     if (_leftHostKeys == nil) {
         return;
     }
     CGRect bounds = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
+    NSArray<UIButton*>* allKeys = [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys];
+    NSString* placement = [self hostKeysPlacement];
+    CGFloat bottom = CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP);
+    CGFloat top = CGRectGetMinY(bounds) + MAX(safe.top, HOST_KEY_GAP);
+    CGFloat middle = CGRectGetMidX(bounds);
+    
+    if (_managesStreamFrame && [placement isEqualToString:HOST_KEYS_SIDE]) {
+        // One column down the trailing side, from the bottom up
+        [self stackHostKeys:allKeys centeredAtX:CGRectGetMaxX(bounds) - safe.right - HOST_KEY_BAR / 2
+                 fromBottom:bottom downTo:top];
+        return;
+    }
+    if (_managesStreamFrame && [placement isEqualToString:HOST_KEYS_BOTTOM]) {
+        // One row along the bottom: system keys from the left, editing keys from the right
+        CGFloat y = CGRectGetMaxY(bounds) - safe.bottom - HOST_KEY_BAR / 2;
+        [self rowHostKeys:_leftHostKeys fromX:CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_GAP) step:1
+              centeredAtY:y limit:middle - HOST_KEY_GAP];
+        [self rowHostKeys:_rightHostKeys fromX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) step:-1
+              centeredAtY:y limit:middle + HOST_KEY_GAP];
+        return;
+    }
+    
+    // The black bars the picture leaves beside or below itself
     CGSize video = [_streamView getVideoAreaSize];
     CGFloat sideBar = (bounds.size.width - video.width) / 2;
     CGFloat bottomBar = (bounds.size.height - video.height) / 2;
-    CGFloat needed = HOST_KEY_SIZE + HOST_KEY_GAP;
-    
-    if (sideBar >= needed) {
+    if (sideBar >= HOST_KEY_BAR) {
         // One group at the bottom of each side bar. On a phone on its side, one bar has the
         // Dynamic Island or notch at mid-height; keys there stay below it.
-        CGFloat bottom = CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP);
-        CGFloat top = CGRectGetMinY(bounds) + MAX(safe.top, HOST_KEY_GAP);
         CGFloat belowIsland = CGRectGetMidY(bounds) + HOST_KEY_ISLAND_REACH;
         UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
         BOOL hasIsland = MAX(safe.left, safe.right) > 40;
@@ -388,16 +508,15 @@
             [self stackHostKeys:[_rightHostKeys arrayByAddingObjectsFromArray:extra] centeredAtX:rightX fromBottom:bottom downTo:top];
         }
     }
-    else if (bottomBar - safe.bottom >= needed) {
+    else if (bottomBar - safe.bottom >= HOST_KEY_BAR) {
         CGFloat y = CGRectGetMaxY(bounds) - bottomBar + (bottomBar - safe.bottom) / 2;
-        CGFloat middle = CGRectGetMidX(bounds);
         [self rowHostKeys:_leftHostKeys fromX:CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_GAP) step:1
               centeredAtY:y limit:middle - HOST_KEY_GAP];
         [self rowHostKeys:_rightHostKeys fromX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) step:-1
               centeredAtY:y limit:middle + HOST_KEY_GAP];
     }
     else {
-        for (UIButton* key in [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys]) {
+        for (UIButton* key in allKeys) {
             key.hidden = YES;
         }
     }
@@ -405,7 +524,8 @@
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    [self layoutHostKeys];
+    // Before the stream starts too, so the video layer is created at its final size
+    [self applyHostKeysPlacement];
 }
 
 - (void)hostKeyTouched {

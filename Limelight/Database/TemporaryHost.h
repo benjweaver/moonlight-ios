@@ -25,6 +25,8 @@
 @property (atomic, nullable, retain) NSString *ipv6Address;
 @property (atomic, nullable, retain) NSString *mac;
 @property (atomic)                   int serverCodecModeSupport;
+// "macos", "windows", or "linux" when the host reports it; not saved, refreshed from serverinfo
+@property (atomic, nullable, retain) NSString *hostPlatform;
 
 NS_ASSUME_NONNULL_BEGIN
 

@@ -661,6 +661,8 @@ static NSMutableSet* hostList;
     }
     
     _streamConfig.serverCodecModeSupport = app.host.serverCodecModeSupport;
+    // Known before the stream starts, so the stream screen can leave room for the host's keys
+    _streamConfig.hostPlatform = app.host.hostPlatform;
     
     switch (streamSettings.preferredCodec) {
         case CODEC_PREF_AV1:

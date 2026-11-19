@@ -78,7 +78,10 @@
     
     // Populate the config's version fields from serverinfo
     _config.appVersion = appversion;
-    _config.hostPlatform = [serverInfoResp getStringTag:@"HostPlatform"];
+    NSString* hostPlatform = [serverInfoResp getStringTag:@"HostPlatform"];
+    if (hostPlatform != nil) {
+        _config.hostPlatform = hostPlatform;
+    }
     _config.gfeVersion = gfeVersion;
     
     // resumeApp and launchApp handle calling launchFailed
