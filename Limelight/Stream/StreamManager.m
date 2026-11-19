@@ -78,6 +78,7 @@
     
     // Populate the config's version fields from serverinfo
     _config.appVersion = appversion;
+    _config.hostPlatform = [serverInfoResp getStringTag:@"HostPlatform"];
     _config.gfeVersion = gfeVersion;
     
     // resumeApp and launchApp handle calling launchFailed

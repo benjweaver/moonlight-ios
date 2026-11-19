@@ -12,6 +12,7 @@
 @property unsigned short httpsPort;
 @property NSString* appVersion;
 @property NSString* gfeVersion;
+@property NSString* hostPlatform; // "macos", "windows", or "linux" when the host reports it
 @property NSString* appID;
 @property NSString* appName;
 @property NSString* rtspSessionUrl;

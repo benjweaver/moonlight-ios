@@ -6,6 +6,7 @@
 //  Copyright (c) 2015 Moonlight Stream. All rights reserved.
 //
 
+#import <objc/runtime.h>
 #import "StreamFrameViewController.h"
 #import "MainFrameViewController.h"
 #import "VideoDecoderRenderer.h"
@@ -218,18 +219,32 @@
 
 #if !TARGET_OS_TV
 // Windows key codes, which the host maps to its own keys (Command and Option on a Mac)
+#define VK_TAB 0x09
 #define VK_SPACE 0x20
 #define VK_UP 0x26
 #define VK_D 0x44
+#define VK_S 0x53
 #define VK_Z 0x5A
 #define VK_LWIN 0x5B
 #define VK_F2 0x71
+#define VK_F3 0x72
 #define VK_LCONTROL 0xA2
-#define VK_LMENU 0xA4
 
 #define HOST_KEY_SIZE 44.0
 #define HOST_KEY_GAP 8.0
 #define HOST_KEY_ISLAND_REACH 70.0  // Half the Dynamic Island's length along the edge, with a margin
+
+- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers {
+    UIButton* button = [self hostKeyWithSymbol:symbol label:label action:@selector(hostShortcutPressed:)];
+    objc_setAssociatedObject(button, "key", @(key), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, "modifiers", modifiers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return button;
+}
+
+- (void)hostShortcutPressed:(UIButton*)sender {
+    [self sendHostShortcut:[objc_getAssociatedObject(sender, "key") shortValue]
+                 modifiers:objc_getAssociatedObject(sender, "modifiers")];
+}
 
 - (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action {
     UIButtonConfiguration* config = [UIButtonConfiguration plainButtonConfiguration];
@@ -253,21 +268,42 @@
 // either yet), and system shortcuts need a keyboard. So the black bars around the picture hold
 // keys for them, in two groups, one under each thumb.
 - (void)addHostKeys {
-    if (_leftHostKeys != nil) {
+    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys
+    NSString* platform = _streamConfig.hostPlatform;
+    if (_leftHostKeys != nil || !([platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"])) {
         return;
     }
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
     _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    _leftHostKeys = @[
-        [self hostKeyWithSymbol:@"dock.rectangle" label:@"Show or Hide Dock" action:@selector(hostDockPressed)],
-        [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" action:@selector(hostMenuBarPressed)],
-        [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)],
-    ];
-    _rightHostKeys = @[
-        [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" action:@selector(hostSpotlightPressed)],
-        [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" action:@selector(hostMissionControlPressed)],
-        [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" action:@selector(hostUndoPressed)],
-    ];
+    UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)];
+    NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
+    NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
+    if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
+        _leftHostKeys = @[
+            // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen apps
+            [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control],
+            // Control-F2 moves focus to the menu bar, which also shows it in a full-screen app
+            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F2 modifiers:control],
+            keyboard,
+        ];
+        _rightHostKeys = @[
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command],
+            [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control],
+            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command],
+        ];
+    }
+    else {
+        _leftHostKeys = @[
+            [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[]],
+            [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command],
+            keyboard,
+        ];
+        _rightHostKeys = @[
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command],
+            [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command],
+            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control],
+        ];
+    }
     [self layoutHostKeys];
 }
 
@@ -361,31 +397,10 @@
     });
 }
 
-- (void)hostDockPressed {
-    // Option-Command-D: Turn Dock Hiding On/Off
-    [self sendHostShortcut:VK_D modifiers:@[@(VK_LMENU), @(VK_LWIN)]];
-}
-
-- (void)hostMenuBarPressed {
-    // Control-F2: Move focus to the menu bar, which also shows it in a full-screen app
-    [self sendHostShortcut:VK_F2 modifiers:@[@(VK_LCONTROL)]];
-}
-
 - (void)hostKeyboardPressed {
     [_streamView toggleKeyboard];
 }
 
-- (void)hostSpotlightPressed {
-    [self sendHostShortcut:VK_SPACE modifiers:@[@(VK_LWIN)]];
-}
-
-- (void)hostMissionControlPressed {
-    [self sendHostShortcut:VK_UP modifiers:@[@(VK_LCONTROL)]];
-}
-
-- (void)hostUndoPressed {
-    [self sendHostShortcut:VK_Z modifiers:@[@(VK_LWIN)]];
-}
 #endif
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
