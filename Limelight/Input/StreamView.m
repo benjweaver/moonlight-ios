@@ -67,6 +67,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     // Native touch and pen input (requires host support)
     BOOL absoluteTouchMode;
     BOOL pencilAsPen;
+    StreamConfiguration* hostConfig;  // Its hostPlatform is filled in once the stream starts
     NSMapTable<UITouch*, NSNumber*>* nativeFingerIds;
     UITouch* activePenTouch;
     BOOL penHovering;
@@ -83,6 +84,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
      interactionDelegate:(id<UserInteractionDelegate>)interactionDelegate
                   config:(StreamConfiguration*)streamConfig {
     self->interactionDelegate = interactionDelegate;
+    self->hostConfig = streamConfig;
     self->streamAspectRatio = (float)streamConfig.width / (float)streamConfig.height;
     
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
@@ -793,16 +795,37 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         UIToolbar *customToolbarView = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
         
         UIBarButtonItem *doneBarButton = [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO];
-        UIBarButtonItem *windowsBarButton = [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES];
-        UIBarButtonItem *tabBarButton = [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO];
-        UIBarButtonItem *shiftBarButton = [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES];
-        UIBarButtonItem *escapeBarButton = [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO];
-        UIBarButtonItem *controlBarButton = [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES];
-        UIBarButtonItem *altBarButton = [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES];
-        UIBarButtonItem *deleteBarButton = [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO];
         UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-        
-        [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
+        UIColor* keyColor = [UIColor blackColor];
+        SEL clicked = @selector(toolbarButtonClicked:);
+        if ([hostConfig.hostPlatform isEqualToString:@"macos"]) {
+            // A Mac's own modifier keys, in the order of its keyboard. The key codes are the same:
+            // the host maps the Windows key to Command and Alt to Option.
+            [customToolbarView setItems:@[
+                doneBarButton,
+                [self createButtonWithImageNamed:@"sf:escape" backgroundColor:keyColor target:self action:clicked keyCode:0x1B isToggleable:NO],
+                [self createButtonWithImageNamed:@"sf:arrow.right.to.line" backgroundColor:keyColor target:self action:clicked keyCode:0x09 isToggleable:NO],
+                [self createButtonWithImageNamed:@"sf:shift" backgroundColor:keyColor target:self action:clicked keyCode:0xA0 isToggleable:YES],
+                [self createButtonWithImageNamed:@"sf:control" backgroundColor:keyColor target:self action:clicked keyCode:0xA2 isToggleable:YES],
+                [self createButtonWithImageNamed:@"sf:option" backgroundColor:keyColor target:self action:clicked keyCode:0xA4 isToggleable:YES],
+                [self createButtonWithImageNamed:@"sf:command" backgroundColor:keyColor target:self action:clicked keyCode:0x5B isToggleable:YES],
+                [self createButtonWithImageNamed:@"sf:delete.right" backgroundColor:keyColor target:self action:clicked keyCode:0x2E isToggleable:NO],
+                flexibleSpace,
+            ]];
+        }
+        else {
+            [customToolbarView setItems:@[
+                doneBarButton,
+                [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x5B isToggleable:YES],
+                [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x1B isToggleable:NO],
+                [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x09 isToggleable:NO],
+                [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0xA0 isToggleable:YES],
+                [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0xA2 isToggleable:YES],
+                [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0xA4 isToggleable:YES],
+                [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x2E isToggleable:NO],
+                flexibleSpace,
+            ]];
+        }
         keyInputField.inputAccessoryView = customToolbarView;
 #endif
         [keyInputField becomeFirstResponder];
@@ -816,7 +839,16 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 }
 
 - (UIBarButtonItem *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
-    UIImage *image = [UIImage imageNamed:imageName];
+    UIImage *image;
+    if ([imageName hasPrefix:@"sf:"]) {
+        // An SF Symbol, drawn white like the bundled key images
+        UIImageSymbolConfiguration* symbol = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightMedium];
+        image = [[UIImage systemImageNamed:[imageName substringFromIndex:3] withConfiguration:symbol]
+                 imageWithTintColor:[UIColor whiteColor] renderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
+    else {
+        image = [UIImage imageNamed:imageName];
+    }
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
     [button setImage:image forState:UIControlStateNormal];
     button.frame = CGRectMake(0, 0, 30, 30);

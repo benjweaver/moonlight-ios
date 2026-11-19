@@ -220,10 +220,13 @@
 #if !TARGET_OS_TV
 // Windows key codes, which the host maps to its own keys (Command and Option on a Mac)
 #define VK_TAB 0x09
+#define VK_ESCAPE 0x1B
 #define VK_SPACE 0x20
 #define VK_UP 0x26
+#define VK_C 0x43
 #define VK_D 0x44
 #define VK_S 0x53
+#define VK_V 0x56
 #define VK_Z 0x5A
 #define VK_LWIN 0x5B
 #define VK_F3 0x72
@@ -278,19 +281,27 @@
     UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)];
     NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
     NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
+    UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[]];
     if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
+        // System keys under the left thumb, most used nearest it. Nine keys in all: a phone on its
+        // side fits seven in one bar and two below the Dynamic Island in the other.
         _leftHostKeys = @[
-            // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen apps
+            // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
+            // apps. The focus highlights an icon; Escape puts the Dock away again.
             [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control],
             // Control-F8 moves focus to the status menus, which shows the menu bar in a full-screen
             // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
             [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control],
             keyboard,
-        ];
-        _rightHostKeys = @[
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command],
             [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control],
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command],
+        ];
+        // Editing keys under the right thumb
+        _rightHostKeys = @[
             [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command],
+            escape,
+            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:command],
+            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:command],
         ];
     }
     else {
@@ -298,24 +309,35 @@
             [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[]],
             [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command],
             keyboard,
-        ];
-        _rightHostKeys = @[
             [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command],
             [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command],
+        ];
+        _rightHostKeys = @[
             [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control],
+            escape,
+            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:control],
+            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control],
         ];
     }
     [self layoutHostKeys];
 }
 
-// Stacks keys upward from the bottom of a side bar, as many as fit under `top`
-- (void)stackHostKeys:(NSArray<UIButton*>*)keys centeredAtX:(CGFloat)x fromBottom:(CGFloat)bottom downTo:(CGFloat)top {
+// Stacks keys upward from the bottom of a side bar, as many as fit under `top`, and returns the
+// ones that didn't fit
+- (NSArray<UIButton*>*)stackHostKeys:(NSArray<UIButton*>*)keys centeredAtX:(CGFloat)x fromBottom:(CGFloat)bottom downTo:(CGFloat)top {
+    NSMutableArray<UIButton*>* leftOver = [NSMutableArray array];
     CGFloat y = bottom - HOST_KEY_SIZE;
     for (UIButton* key in keys) {
-        key.hidden = y < top;
+        if (y < top) {
+            key.hidden = YES;
+            [leftOver addObject:key];
+            continue;
+        }
+        key.hidden = NO;
         key.frame = CGRectMake(x - HOST_KEY_SIZE / 2, y, HOST_KEY_SIZE, HOST_KEY_SIZE);
         y -= HOST_KEY_SIZE + HOST_KEY_GAP;
     }
+    return leftOver;
 }
 
 // Lays keys out along the bottom bar, away from `fromX` in the direction of `step`
@@ -353,10 +375,18 @@
         // The interface's landscape-right is the device turned so its top is on the left
         BOOL islandLeft = hasIsland && orientation == UIInterfaceOrientationLandscapeRight;
         BOOL islandRight = hasIsland && orientation == UIInterfaceOrientationLandscapeLeft;
-        [self stackHostKeys:_leftHostKeys centeredAtX:CGRectGetMinX(bounds) + sideBar / 2
-                 fromBottom:bottom downTo:islandLeft ? belowIsland : top];
-        [self stackHostKeys:_rightHostKeys centeredAtX:CGRectGetMaxX(bounds) - sideBar / 2
-                 fromBottom:bottom downTo:islandRight ? belowIsland : top];
+        // The short side places what fits first; the rest go above the other side's own keys
+        CGFloat leftX = CGRectGetMinX(bounds) + sideBar / 2;
+        CGFloat rightX = CGRectGetMaxX(bounds) - sideBar / 2;
+        if (islandRight) {
+            NSArray<UIButton*>* extra = [self stackHostKeys:_rightHostKeys centeredAtX:rightX fromBottom:bottom downTo:belowIsland];
+            [self stackHostKeys:[_leftHostKeys arrayByAddingObjectsFromArray:extra] centeredAtX:leftX fromBottom:bottom downTo:top];
+        }
+        else {
+            NSArray<UIButton*>* extra = [self stackHostKeys:_leftHostKeys centeredAtX:leftX fromBottom:bottom
+                                                     downTo:islandLeft ? belowIsland : top];
+            [self stackHostKeys:[_rightHostKeys arrayByAddingObjectsFromArray:extra] centeredAtX:rightX fromBottom:bottom downTo:top];
+        }
     }
     else if (bottomBar - safe.bottom >= needed) {
         CGFloat y = CGRectGetMaxY(bounds) - bottomBar + (bottomBar - safe.bottom) / 2;
