@@ -3,9 +3,11 @@
 //  Moonlight
 //
 //  The settings the Settings screen edits, read from and saved to the same Core Data record the
-//  old SettingsViewController used (through DataManager), plus the one setting kept in user
-//  defaults (host keys placement). The choices, defaults, and device checks here follow
-//  SettingsViewController.m, so either screen reads what the other wrote.
+//  old SettingsViewController used (through DataManager), plus the settings kept in user
+//  defaults (StreamPreferenceKeys: host keys placement, whether they're hidden, and what tapping a
+//  computer does). The choices, defaults, and device checks here follow SettingsViewController.m,
+//  so either screen reads what the other wrote. Automatic resolution and frame rate are stored as
+//  zeros and resolved through AutoStreamSize (see AutoStreamSize.swift).
 //
 
 import AVFoundation
@@ -89,13 +91,12 @@ enum AudioChoice: Int, CaseIterable, Identifiable {
     }
 }
 
-/// Where the stream screen puts the host keys, stored in user defaults as these strings.
+/// Where the stream screen puts the host keys, stored in user defaults
+/// (StreamPreferenceKeys.hostKeysPlacement) as these strings.
 enum HostKeysPlacement: String, CaseIterable, Identifiable {
     case bars
     case bottom
     case side
-
-    static let defaultsKey = "hostKeysPlacement"
 
     var id: String { rawValue }
 
@@ -107,21 +108,43 @@ enum HostKeysPlacement: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Matches -[StreamFrameViewController hostKeysPlacement]: an iPad's picture usually fills
-    /// its screen, so it gets a bar; a phone's leaves black bars beside it.
-    static var deviceDefault: HostKeysPlacement {
-        UIDevice.current.userInterfaceIdiom == .pad ? .bottom : .bars
+    /// The saved placement, or this kind of device's default, as the stream screen reads it.
+    static var current: HostKeysPlacement {
+        HostKeysPlacement(rawValue: AutoStreamSize.hostKeysPlacement()) ?? .bars
     }
 }
 
-/// The resolution choices, in the old screen's order.
+/// What a plain tap on a computer does, stored in user defaults
+/// (StreamPreferenceKeys.computerTapAction) as these strings.
+enum ComputerTapAction: String, CaseIterable, Identifiable {
+    case apps
+    case desktop
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .apps: return "Shows its apps"
+        case .desktop: return "Connects to its desktop"
+        }
+    }
+
+    /// The saved choice; showing the apps when nothing (or something unknown) is saved.
+    static var current: ComputerTapAction {
+        UserDefaults.standard.string(forKey: StreamPreferenceKeys.computerTapAction)
+            .flatMap(ComputerTapAction.init(rawValue:)) ?? .apps
+    }
+}
+
+/// The resolution choices: Automatic, then the old screen's choices in its order.
 enum ResolutionChoice: Int, CaseIterable, Identifiable {
-    case p360, p720, p1080, p2160, safeArea, full, custom
+    case automatic, p360, p720, p1080, p2160, safeArea, full, custom
 
     var id: Int { rawValue }
 
     var title: String {
         switch self {
+        case .automatic: return "Automatic"
         case .p360: return "360p"
         case .p720: return "720p"
         case .p1080: return "1080p"
@@ -168,7 +191,8 @@ enum DeviceCapabilities {
     static var maximumDimension: Int { hevcDecode ? 8192 : 4096 }
     static let minimumDimension = 256
 
-    /// The app's main window, which the old screen measured for Safe Area and Full.
+    /// The app's main window, which the old screen measured for Safe Area and Full, and which
+    /// Automatic is worked out for.
     @MainActor static var mainWindow: UIWindow? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
@@ -178,6 +202,21 @@ enum DeviceCapabilities {
     /// 120 FPS is offered only on a display that refreshes faster than about 60 Hz.
     @MainActor static var highFrameRate: Bool {
         (mainWindow?.windowScene?.screen.maximumFramesPerSecond ?? 60) > 62
+    }
+
+    /// The frame rate Automatic stands for: the display's fastest.
+    @MainActor static var automaticFrameRate: Int {
+        guard let screen = mainWindow?.windowScene?.screen else { return 60 }
+        return AutoStreamSize.frameRate(stored: 0, screen: screen)
+    }
+
+    /// The size Automatic stands for on this window as it is held now, for a host that does or
+    /// doesn't offer host keys. Settings has no host at hand, so it previews with a Mac ("macos"),
+    /// which offers them.
+    @MainActor static func automaticSize(hostOffersKeys: Bool) -> PixelSize {
+        guard let window = mainWindow else { return .zero }
+        let size = AutoStreamSize.pixelSize(window: window, hostPlatform: hostOffersKeys ? "macos" : nil)
+        return PixelSize(width: Int(size.width), height: Int(size.height))
     }
 }
 
@@ -211,7 +250,18 @@ enum Bitrate {
     /// The bitrate Moonlight suggests for a size and frame rate, from Moonlight Qt (and the
     /// Shield's values before it): a factor interpolated from the pixel count, times the frame
     /// rate (growing more slowly above 60 FPS), capped at 100 Mbps.
+    ///
+    /// Only the pixel count matters, so any size works, upright or on its side: a count between
+    /// two rows is interpolated between them, one below the smallest row gets its factor, and one
+    /// above the largest gets the largest's.
+    ///
+    /// The size and rate must be real ones, with Automatic already resolved. Zeros (or anything
+    /// else that isn't positive) get the suggestion for 1280 × 720 at 60 FPS rather than a
+    /// meaningless number.
     static func suggested(width: Int, height: Int, fps: Int) -> Int {
+        guard width > 0, height > 0, fps > 0 else {
+            return suggested(width: 1280, height: 720, fps: 60)
+        }
         let frameRateFactor = (fps <= 60 ? Float(fps) : sqrtf(Float(fps) / 60) * 60) / 30
 
         let resTable: [(pixels: Int, factor: Float)] = [
@@ -246,6 +296,18 @@ enum Bitrate {
     }
 }
 
+/// The suggested bitrate for Objective-C, so whoever starts a stream suggests the same bitrate as
+/// the Settings screen: `[SettingsBitrate suggestedKbpsForWidth:height:frameRate:]`.
+@objc(SettingsBitrate)
+final class SettingsBitrate: NSObject {
+    /// The bitrate in kilobits per second that Moonlight suggests for a stream of this size in
+    /// pixels and frame rate. Resolve Automatic (zeros) through AutoStreamSize first.
+    @objc(suggestedKbpsForWidth:height:frameRate:)
+    static func suggestedKbps(width: Int, height: Int, frameRate: Int) -> Int {
+        Bitrate.suggested(width: width, height: height, fps: frameRate)
+    }
+}
+
 // MARK: - The model
 
 @MainActor
@@ -253,8 +315,10 @@ enum Bitrate {
 final class SettingsModel {
     // Video
     private(set) var resolution: ResolutionChoice = .p720
-    /// The size each resolution choice stands for on this device. Custom is .zero until set.
+    /// The size each resolution choice stands for on this device. Custom is .zero until set;
+    /// Automatic is what it resolves to now, with the host keys as they're set.
     private(set) var sizes: [ResolutionChoice: PixelSize] = [:]
+    /// The stored frame rate: 30, 60, 120, or 0 for Automatic.
     var frameRate: Int = 60 { didSet { if frameRate != oldValue { applySuggestedBitrate(); save() } } }
     /// An index into Bitrate.table, as a Double for the slider.
     var bitrateIndex: Double = 12 { didSet { if bitrateIndex != oldValue { save() } } }
@@ -266,11 +330,27 @@ final class SettingsModel {
     var touchscreen = false { didSet { if touchscreen != oldValue { save() } } }
     var pencilAsPen = true { didSet { if pencilAsPen != oldValue { save() } } }
     var swipeGestures: SwipeGesturesChoice = .off { didSet { if swipeGestures != oldValue { save() } } }
+    /// Stored inverted, as StreamPreferenceKeys.hostKeysHidden.
+    var hostKeysShown = true {
+        didSet {
+            guard loaded, hostKeysShown != oldValue else { return }
+            UserDefaults.standard.set(!hostKeysShown, forKey: StreamPreferenceKeys.hostKeysHidden)
+            measureAutomaticSize()
+        }
+    }
     var hostKeysPlacement: HostKeysPlacement = .bars {
         didSet {
-            if hostKeysPlacement != oldValue {
-                UserDefaults.standard.set(hostKeysPlacement.rawValue, forKey: HostKeysPlacement.defaultsKey)
-            }
+            guard loaded, hostKeysPlacement != oldValue else { return }
+            UserDefaults.standard.set(hostKeysPlacement.rawValue, forKey: StreamPreferenceKeys.hostKeysPlacement)
+            measureAutomaticSize()
+        }
+    }
+
+    // Computers
+    var computerTapAction: ComputerTapAction = .apps {
+        didSet {
+            guard loaded, computerTapAction != oldValue else { return }
+            UserDefaults.standard.set(computerTapAction.rawValue, forKey: StreamPreferenceKeys.computerTapAction)
         }
     }
 
@@ -295,21 +375,46 @@ final class SettingsModel {
     let canStream4K = DeviceCapabilities.fourK
     let canShow120 = DeviceCapabilities.highFrameRate
     let isPad = UIDevice.current.userInterfaceIdiom == .pad
+    /// The frame rate Automatic stands for on this display.
+    private(set) var automaticFrameRate = 60
+    /// Whether Automatic is larger for a computer that doesn't offer host keys than the size shown
+    /// (which assumes one that does), with the host keys as they're set.
+    private(set) var automaticGrowsWithoutKeys = false
 
     /// False while loading, so the property observers don't save half-loaded values.
     private var loaded = false
 
+    /// Watches the window's scene, so Automatic's size follows the device turning or the window
+    /// being resized (Split View, Stage Manager).
+    @ObservationIgnored private var geometryObservation: NSKeyValueObservation?
+
     init() {
         load()
+        watchWindow()
     }
 
     // MARK: Derived values
 
     var bitrate: Int { Bitrate.table[Int(bitrateIndex.rounded())] }
 
+    /// The size the chosen resolution streams at, with Automatic resolved.
     var chosenSize: PixelSize { sizes[resolution] ?? .zero }
 
-    var frameRateChoices: [Int] { canShow120 ? [30, 60, 120] : [30, 60] }
+    /// The frame rate the chosen one streams at, with Automatic resolved.
+    var resolvedFrameRate: Int { frameRate == 0 ? automaticFrameRate : frameRate }
+
+    /// Automatic (0), then the fixed rates this display can show.
+    var frameRateChoices: [Int] { canShow120 ? [0, 30, 60, 120] : [0, 30, 60] }
+
+    /// "Automatic (120 FPS)" or "60 FPS".
+    func frameRateTitle(_ fps: Int) -> String {
+        fps == 0 ? "Automatic (\(automaticFrameRate) FPS)" : "\(fps) FPS"
+    }
+
+    /// "Automatic, 120 frames per second", for VoiceOver.
+    func frameRateSpokenTitle(_ fps: Int) -> String {
+        fps == 0 ? "Automatic, \(automaticFrameRate) frames per second" : "\(fps) frames per second"
+    }
 
     var codecChoices: [CodecPreference] {
         CodecPreference.allCases.filter { codec in
@@ -361,19 +466,57 @@ final class SettingsModel {
 
     // MARK: Loading and saving
 
+    /// Reads every setting again, for when the screen appears: the stream screen saves the touch
+    /// mode and the host keys settings itself, so values read earlier can be out of date.
+    func reload() {
+        load()
+    }
+
+    private func watchWindow() {
+        guard let scene = DeviceCapabilities.mainWindow?.windowScene else { return }
+        geometryObservation = scene.observe(\.effectiveGeometry, options: [.new]) { [weak self] _, _ in
+            // Measure once the window has taken its new size and safe area
+            Task { @MainActor [weak self] in
+                self?.measureAutomaticSize()
+            }
+        }
+    }
+
+    /// Works out the size Automatic stands for again, after the host keys settings change or the
+    /// window changes size.
+    func measureAutomaticSize() {
+        let size = DeviceCapabilities.automaticSize(hostOffersKeys: true)
+        let grows = DeviceCapabilities.automaticSize(hostOffersKeys: false) != size
+        // Assign only changes, so a resize that leaves them alone doesn't redraw the form
+        if sizes[.automatic] != size {
+            sizes[.automatic] = size
+        }
+        if automaticGrowsWithoutKeys != grows {
+            automaticGrowsWithoutKeys = grows
+        }
+    }
+
     private func load() {
+        loaded = false
         let settings = DataManager().getSettings()
 
-        // Safe Area and Full come from the main window, in pixels, as the old screen measured it
+        // Safe Area and Full come from the main window, in pixels, as the old screen measured it.
+        // The old screen ran only in landscape, as streams do; this one can be upright, so measure
+        // the window as it is on its side, which also keeps sizes saved by the old screen matching.
         var safeArea = PixelSize.zero
         var full = PixelSize.zero
         if let window = DeviceCapabilities.mainWindow {
             let scale = window.windowScene?.screen.scale ?? window.traitCollection.displayScale
-            let frame = window.frame
+            let bounds = window.bounds
             let insets = window.safeAreaInsets
-            safeArea = PixelSize(width: Int((frame.width - insets.left - insets.right) * scale),
-                                 height: Int(frame.height * scale))
-            full = PixelSize(width: Int(frame.width * scale), height: Int(frame.height * scale))
+            let long = max(bounds.width, bounds.height)
+            let short = min(bounds.width, bounds.height)
+            // On its side, a phone's sensor housing (the top inset when upright) is at one side
+            let sideInsets = bounds.height > bounds.width && !isPad
+                ? insets.top * 2
+                : insets.left + insets.right
+            safeArea = PixelSize(width: Int((long - sideInsets) * scale), height: Int(short * scale))
+            full = PixelSize(width: Int(long * scale), height: Int(short * scale))
         }
 
         let stored = PixelSize(width: settings?.width?.intValue ?? 1280,
@@ -386,16 +529,22 @@ final class SettingsModel {
             .safeArea: safeArea,
             .full: full,
         ]
-        // The custom entry holds the stored size only when it isn't one of the presets
+        let automatic = AutoStreamSize.isAutomatic(width: stored.width, height: stored.height)
+        // The custom entry holds the stored size only when it isn't Automatic or a preset
         let isPreset = table.values.contains(stored)
-        table[.custom] = (stored == .zero || isPreset) ? .zero : stored
+        table[.custom] = (automatic || isPreset) ? .zero : stored
         sizes = table
 
-        // The first choice that matches, in the old screen's order; 720p if none does
-        resolution = ResolutionChoice.allCases.first { table[$0] == stored } ?? .p720
+        // Automatic for zeros; otherwise the first fixed choice that matches, in the old screen's
+        // order (Custom when none of the others do). Automatic's own size never matches a stored
+        // one: it changes with the host keys settings, and a fixed size stays fixed.
+        resolution = automatic
+            ? .automatic
+            : ResolutionChoice.allCases.first { $0 != .automatic && table[$0] == stored } ?? .p720
 
+        automaticFrameRate = DeviceCapabilities.automaticFrameRate
         let storedRate = settings?.framerate?.intValue ?? 60
-        frameRate = (storedRate == 30 || (storedRate == 120 && canShow120)) ? storedRate : 60
+        frameRate = (storedRate == 0 || storedRate == 30 || (storedRate == 120 && canShow120)) ? storedRate : 60
 
         // Land exactly on a slider notch
         bitrateIndex = Double(Bitrate.index(for: settings?.bitrate?.intValue ?? 10_000))
@@ -418,25 +567,27 @@ final class SettingsModel {
         statsOverlay = settings?.statsOverlay ?? false
         x1Mouse = settings?.btMouseSupport ?? false
 
-        let placement = UserDefaults.standard.string(forKey: HostKeysPlacement.defaultsKey)
-        hostKeysPlacement = placement.flatMap(HostKeysPlacement.init(rawValue:)) ?? .deviceDefault
+        hostKeysShown = !UserDefaults.standard.bool(forKey: StreamPreferenceKeys.hostKeysHidden)
+        hostKeysPlacement = .current
+        computerTapAction = .current
+        measureAutomaticSize()
 
         loaded = true
     }
 
     /// Resets the bitrate to the suggestion for the chosen size and frame rate, as the old
-    /// screen did whenever either changed.
+    /// screen did whenever either changed. Automatic counts as the size and rate it resolves to.
     private func applySuggestedBitrate() {
         guard loaded else { return }
         let size = chosenSize
-        let suggested = Bitrate.suggested(width: size.width, height: size.height, fps: frameRate)
+        let suggested = Bitrate.suggested(width: size.width, height: size.height, fps: resolvedFrameRate)
         bitrateIndex = Double(Bitrate.index(for: suggested))
     }
 
-    /// Writes every setting, as the old screen's saveSettings did.
+    /// Writes every setting, as the old screen's saveSettings did. Automatic is stored as zeros.
     func save() {
         guard loaded else { return }
-        let size = chosenSize
+        let size = resolution == .automatic ? .zero : chosenSize
         DataManager().saveSettings(withBitrate: bitrate,
                                    framerate: frameRate,
                                    height: size.height,

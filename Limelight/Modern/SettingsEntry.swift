@@ -27,7 +27,7 @@ final class ModernSettings: NSObject {
 
     /// For checking the screen in debug builds: with the launch argument
     /// `-MLShowModernSettings YES`, presents Settings as soon as the first scene is active.
-    /// `-MLModernSettingsSection audio` (or video, touch, controllers, advanced) scrolls it to a
+    /// `-MLModernSettingsSection audio` (or computers, video, touch, controllers, advanced) scrolls it to a
     /// section. AppDelegate's `#if DEBUG` block calls this.
     @objc static func presentAtLaunchIfRequested() {
         let defaults = UserDefaults.standard
