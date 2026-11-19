@@ -466,8 +466,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 
 // A fingertip lands a few points in from the edge of the phone, which on the host's much larger
 // display is too far in for it to start an edge swipe (the Dock, the menu bar). UIKit points are
-// nearly the same physical size on every iPhone (about 2.5 mm and 1.2 mm here) and a little larger
-// on an iPad (about 3 mm and 1.5 mm), which is still a fingertip's width.
+// nearly the same physical size on every iPhone, so these work out to about 2.5 mm and 1.2 mm.
 #define EDGE_START_ZONE 16.0
 #define EDGE_START_SLOP 8.0
 #define EDGE_START_HOLD 0.15
@@ -487,15 +486,8 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 - (BOOL)resolveEdgeStartForTouch:(UITouch*)touch pointerId:(NSNumber*)pointerId type:(uint8_t)type location:(CGPoint)location {
     CGPoint point = [touch locationInView:self];
     if (type == LI_TOUCH_EVENT_DOWN) {
-        // Only where the view's edge is the screen's edge: on an iPad with Stage Manager, Split
-        // View, or Slide Over, the window can end short of it, and swipes from the real edge
-        // belong to iPadOS anyway.
-        UIScreen* screen = self.window.windowScene.screen;
-        CGRect onScreen = screen != nil ? [self convertRect:self.bounds toCoordinateSpace:screen.coordinateSpace] : CGRectNull;
-        BOOL topIsScreenEdge = !CGRectIsNull(onScreen) && CGRectGetMinY(onScreen) <= CGRectGetMinY(screen.bounds) + 1;
-        BOOL bottomIsScreenEdge = !CGRectIsNull(onScreen) && CGRectGetMaxY(onScreen) >= CGRectGetMaxY(screen.bounds) - 1;
-        BOOL nearTop = topIsScreenEdge && point.y <= CGRectGetMinY(self.bounds) + EDGE_START_ZONE;
-        BOOL nearBottom = bottomIsScreenEdge && point.y >= CGRectGetMaxY(self.bounds) - EDGE_START_ZONE;
+        BOOL nearTop = point.y <= CGRectGetMinY(self.bounds) + EDGE_START_ZONE;
+        BOOL nearBottom = point.y >= CGRectGetMaxY(self.bounds) - EDGE_START_ZONE;
         if (!nearTop && !nearBottom) {
             return YES;
         }
