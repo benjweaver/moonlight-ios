@@ -9,3 +9,7 @@
 // The Computers and Apps screens show these.
 #import "TemporaryHost.h"
 #import "TemporaryApp.h"
+
+// Settings screen (Limelight/Modern/Settings*.swift)
+#import "DataManager.h"
+#import "TemporarySettings.h"
