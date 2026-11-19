@@ -73,8 +73,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     BOOL penHoverLeavePending;
     NSUInteger penHoverGeneration;
     NSMapTable<UITouch*, NSValue*>* lastFingerPoints;
-    NSMapTable<UITouch*, NSValue*>* heldEdgeStarts;  // Normalized start of a finger held at the top or bottom edge
-    NSMapTable<UITouch*, NSNumber*>* heldEdgeTimes;
     BOOL fingerSendFailed;
     BOOL penEraserActive;
     BOOL penSecondaryArmed;
@@ -94,8 +92,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     pencilAsPen = settings.pencilAsPen;
     nativeFingerIds = [NSMapTable strongToStrongObjectsMapTable];
     lastFingerPoints = [NSMapTable strongToStrongObjectsMapTable];
-    heldEdgeStarts = [NSMapTable strongToStrongObjectsMapTable];
-    heldEdgeTimes = [NSMapTable strongToStrongObjectsMapTable];
 #endif
     
     keysDown = [[NSMutableSet alloc] init];
@@ -378,8 +374,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
                              0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
             [nativeFingerIds removeObjectForKey:touch];
             [lastFingerPoints removeObjectForKey:touch];
-            [heldEdgeStarts removeObjectForKey:touch];
-            [heldEdgeTimes removeObjectForKey:touch];
         }
     }
 }
@@ -464,71 +458,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
 }
 
-// A fingertip lands a few points in from the edge of the phone, which on the host's much larger
-// display is too far in for it to start an edge swipe (the Dock, the menu bar). UIKit points are
-// nearly the same physical size on every iPhone, so these work out to about 2.5 mm and 1.2 mm.
-#define EDGE_START_ZONE 16.0
-#define EDGE_START_SLOP 8.0
-#define EDGE_START_HOLD 0.15
-
-- (void)sendFingerDownWithPointerId:(NSNumber*)pointerId location:(CGPoint)location touch:(UITouch*)touch {
-    CGSize videoSize = [self getVideoAreaSize];
-    float contactArea = videoSize.width > 0 ? MIN(MAX((float)(touch.majorRadius * 2 / videoSize.width), 0.0f), 1.0f) : 0.0f;
-    LiSendTouchEvent(LI_TOUCH_EVENT_DOWN, pointerId.unsignedIntValue, location.x, location.y,
-                     0.0f, contactArea, 0.0f, LI_ROT_UNKNOWN);
-    [lastFingerPoints setObject:[NSValue valueWithCGPoint:location] forKey:touch];
-}
-
-// Holds a finger that lands at the top or bottom edge until it shows what it is: moving inward
-// sends its down exactly on the edge, so the host sees an edge swipe; lifting or holding still
-// sends it where it landed, so taps near the edge stay exact. Returns whether the caller should
-// go on to send this event.
-- (BOOL)resolveEdgeStartForTouch:(UITouch*)touch pointerId:(NSNumber*)pointerId type:(uint8_t)type location:(CGPoint)location {
-    CGPoint point = [touch locationInView:self];
-    if (type == LI_TOUCH_EVENT_DOWN) {
-        BOOL nearTop = point.y <= CGRectGetMinY(self.bounds) + EDGE_START_ZONE;
-        BOOL nearBottom = point.y >= CGRectGetMaxY(self.bounds) - EDGE_START_ZONE;
-        if (!nearTop && !nearBottom) {
-            return YES;
-        }
-        [heldEdgeStarts setObject:[NSValue valueWithCGPoint:point] forKey:touch];
-        [heldEdgeTimes setObject:@(touch.timestamp) forKey:touch];
-        return NO;
-    }
-    
-    NSValue* held = [heldEdgeStarts objectForKey:touch];
-    if (held == nil) {
-        return YES;
-    }
-    if (type == LI_TOUCH_EVENT_CANCEL) {
-        // Never put down, so there is nothing to cancel.
-        [heldEdgeStarts removeObjectForKey:touch];
-        [heldEdgeTimes removeObjectForKey:touch];
-        return NO;
-    }
-    CGPoint start = held.CGPointValue;
-    CGPoint startLocation;
-    [self normalizeLocation:start into:&startLocation];
-    BOOL fromBottom = start.y >= CGRectGetMaxY(self.bounds) - EDGE_START_ZONE;
-    CGFloat inward = fromBottom ? start.y - point.y : point.y - start.y;
-    
-    if (type == LI_TOUCH_EVENT_MOVE) {
-        if (inward >= EDGE_START_SLOP) {
-            startLocation.y = fromBottom ? 1.0f : 0.0f;
-        }
-        else if (touch.timestamp - [heldEdgeTimes objectForKey:touch].doubleValue < EDGE_START_HOLD &&
-                 hypot(point.x - start.x, point.y - start.y) < EDGE_START_SLOP) {
-            return NO;
-        }
-    }
-    
-    // Moving inward, moving another way, holding, or lifting: put it down now, then send this event.
-    [heldEdgeStarts removeObjectForKey:touch];
-    [heldEdgeTimes removeObjectForKey:touch];
-    [self sendFingerDownWithPointerId:pointerId location:startLocation touch:touch];
-    return YES;
-}
-
 - (void)handleFingerTouch:(UITouch*)touch {
     NSNumber* pointerId = [nativeFingerIds objectForKey:touch];
     uint8_t type;
@@ -571,10 +500,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     // Send the final position with the UP too, since moves are unreliable
     CGPoint location;
     [self normalizeLocation:[touch locationInView:self] into:&location];
-    
-    if (![self resolveEdgeStartForTouch:touch pointerId:pointerId type:type location:location]) {
-        return;
-    }
     
     // Touch packets aren't batched by the host connection, so don't spend queue space
     // on moves that didn't go anywhere.
@@ -619,8 +544,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
     [nativeFingerIds removeAllObjects];
     [lastFingerPoints removeAllObjects];
-    [heldEdgeStarts removeAllObjects];
-    [heldEdgeTimes removeAllObjects];
 }
 
 - (void)cancelAllNativeTouches {
@@ -628,8 +551,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
         [nativeFingerIds removeAllObjects];
         [lastFingerPoints removeAllObjects];
-        [heldEdgeStarts removeAllObjects];
-        [heldEdgeTimes removeAllObjects];
         fingerSendFailed = NO;
     }
     penHoverGeneration++;
