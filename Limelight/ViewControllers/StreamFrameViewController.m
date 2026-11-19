@@ -1095,16 +1095,16 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 #endif
 
-    [_streamMan stopStream];
+    StreamManager* previous = _streamMan;
     StreamManager* next = [[StreamManager alloc] initWithConfig:self.streamConfig renderView:_streamView connectionCallbacks:self];
     _streamMan = next;
-    // The old connection stops on a queue of its own; give it a moment to let the host go
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Start the new stream once the old one is fully down, so the host never sees two at once
+    [previous stopStreamWithCompletion:^{
         if (!self->_tornDown && self->_streamMan == next) {
             NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
             [opQueue addOperation:next];
         }
-    });
+    }];
 }
 
 - (void)showResizeOverlay {
