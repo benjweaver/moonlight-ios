@@ -30,6 +30,12 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 - (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options {
     return connectingSceneSession.configuration;
 }
+
+// Info.plist lists only landscape, which the stream needs. The Computers and Apps screens work in
+// any orientation, so allow them all here and let the navigation stack narrow it for the stream.
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
+    return UIInterfaceOrientationMaskAll;
+}
 #endif
 
 
