@@ -75,7 +75,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     NSMapTable<UITouch*, NSValue*>* lastFingerPoints;
     NSMapTable<UITouch*, NSValue*>* heldEdgeStarts;  // Normalized start of a finger held at the top or bottom edge
     NSMapTable<UITouch*, NSNumber*>* heldEdgeTimes;
-    NSMutableSet<UITouch*>* pendingLifts;  // Edge taps put down and waiting for their lift
     BOOL fingerSendFailed;
     BOOL penEraserActive;
     BOOL penSecondaryArmed;
@@ -97,7 +96,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     lastFingerPoints = [NSMapTable strongToStrongObjectsMapTable];
     heldEdgeStarts = [NSMapTable strongToStrongObjectsMapTable];
     heldEdgeTimes = [NSMapTable strongToStrongObjectsMapTable];
-    pendingLifts = [NSMutableSet set];
 #endif
     
     keysDown = [[NSMutableSet alloc] init];
@@ -375,8 +373,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
     
     for (UITouch* touch in [[nativeFingerIds keyEnumerator] allObjects]) {
-        // An edge tap's touch has ended, but its lift is still on its way
-        if (![liveTouches containsObject:touch] && ![pendingLifts containsObject:touch]) {
+        if (![liveTouches containsObject:touch]) {
             LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL, [nativeFingerIds objectForKey:touch].unsignedIntValue,
                              0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
             [nativeFingerIds removeObjectForKey:touch];
@@ -474,7 +471,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 #define EDGE_START_ZONE 16.0
 #define EDGE_START_SLOP 8.0
 #define EDGE_START_HOLD 0.15
-#define EDGE_TAP_LENGTH 0.04
 
 - (void)sendFingerDownWithPointerId:(NSNumber*)pointerId location:(CGPoint)location touch:(UITouch*)touch {
     CGSize videoSize = [self getVideoAreaSize];
@@ -484,28 +480,10 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     [lastFingerPoints setObject:[NSValue valueWithCGPoint:location] forKey:touch];
 }
 
-// Puts a held finger down: on the edge it started near, or where it landed.
-- (void)releaseHeldTouch:(UITouch*)touch onEdge:(BOOL)onEdge {
-    NSValue* held = [heldEdgeStarts objectForKey:touch];
-    NSNumber* pointerId = [nativeFingerIds objectForKey:touch];
-    if (held == nil || pointerId == nil) {
-        return;
-    }
-    CGPoint start = held.CGPointValue;
-    CGPoint startLocation;
-    [self normalizeLocation:start into:&startLocation];
-    if (onEdge) {
-        startLocation.y = start.y >= CGRectGetMidY(self.bounds) ? 1.0f : 0.0f;
-    }
-    [heldEdgeStarts removeObjectForKey:touch];
-    [heldEdgeTimes removeObjectForKey:touch];
-    [self sendFingerDownWithPointerId:pointerId location:startLocation touch:touch];
-}
-
 // Holds a finger that lands at the top or bottom edge until it shows what it is: moving inward
-// sends its down exactly on the edge, so the host sees an edge swipe; anything else (moving
-// another way, staying put for EDGE_START_HOLD, lifting) sends it where it landed, so taps and
-// presses near the edge stay exact. Returns whether the caller should go on to send this event.
+// sends its down exactly on the edge, so the host sees an edge swipe; lifting or holding still
+// sends it where it landed, so taps near the edge stay exact. Returns whether the caller should
+// go on to send this event.
 - (BOOL)resolveEdgeStartForTouch:(UITouch*)touch pointerId:(NSNumber*)pointerId type:(uint8_t)type location:(CGPoint)location {
     CGPoint point = [touch locationInView:self];
     if (type == LI_TOUCH_EVENT_DOWN) {
@@ -523,12 +501,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         }
         [heldEdgeStarts setObject:[NSValue valueWithCGPoint:point] forKey:touch];
         [heldEdgeTimes setObject:@(touch.timestamp) forKey:touch];
-        
-        // A finger that stays put gets no more events, so a timer puts it down where it landed.
-        __weak StreamView* weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(EDGE_START_HOLD * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [weakSelf releaseHeldTouch:touch onEdge:NO];
-        });
         return NO;
     }
     
@@ -536,60 +508,33 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     if (held == nil) {
         return YES;
     }
+    if (type == LI_TOUCH_EVENT_CANCEL) {
+        // Never put down, so there is nothing to cancel.
+        [heldEdgeStarts removeObjectForKey:touch];
+        [heldEdgeTimes removeObjectForKey:touch];
+        return NO;
+    }
     CGPoint start = held.CGPointValue;
+    CGPoint startLocation;
+    [self normalizeLocation:start into:&startLocation];
+    BOOL fromBottom = start.y >= CGRectGetMaxY(self.bounds) - EDGE_START_ZONE;
+    CGFloat inward = fromBottom ? start.y - point.y : point.y - start.y;
     
-    switch (type) {
-        case LI_TOUCH_EVENT_MOVE: {
-            BOOL fromBottom = start.y >= CGRectGetMidY(self.bounds);
-            CGFloat inward = fromBottom ? start.y - point.y : point.y - start.y;
-            if (inward >= EDGE_START_SLOP) {
-                [self releaseHeldTouch:touch onEdge:YES];
-                return YES;
-            }
-            if (hypot(point.x - start.x, point.y - start.y) >= EDGE_START_SLOP) {
-                [self releaseHeldTouch:touch onEdge:NO];
-                return YES;
-            }
+    if (type == LI_TOUCH_EVENT_MOVE) {
+        if (inward >= EDGE_START_SLOP) {
+            startLocation.y = fromBottom ? 1.0f : 0.0f;
+        }
+        else if (touch.timestamp - [heldEdgeTimes objectForKey:touch].doubleValue < EDGE_START_HOLD &&
+                 hypot(point.x - start.x, point.y - start.y) < EDGE_START_SLOP) {
             return NO;
         }
-        case LI_TOUCH_EVENT_UP: {
-            // A quick tap. Put it down now and lift it a moment later: a landing and a lift
-            // with no time between them isn't a tap to the host.
-            [self releaseHeldTouch:touch onEdge:NO];
-            [pendingLifts addObject:touch];
-            __weak StreamView* weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(EDGE_TAP_LENGTH * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [weakSelf finishPendingLift:touch];
-            });
-            return NO;
-        }
-        default:
-            // Cancelled before it was put down: the host never saw it, so only forget it.
-            [heldEdgeStarts removeObjectForKey:touch];
-            [heldEdgeTimes removeObjectForKey:touch];
-            [nativeFingerIds removeObjectForKey:touch];
-            [lastFingerPoints removeObjectForKey:touch];
-            return NO;
     }
-}
-
-- (void)finishPendingLift:(UITouch*)touch {
-    NSNumber* pointerId = [nativeFingerIds objectForKey:touch];
-    if (![pendingLifts containsObject:touch] || pointerId == nil) {
-        return;
-    }
-    [pendingLifts removeObject:touch];
-    CGPoint location = [lastFingerPoints objectForKey:touch].CGPointValue;
-    if (LiSendTouchEvent(LI_TOUCH_EVENT_UP, pointerId.unsignedIntValue, location.x, location.y,
-                         0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN) < 0) {
-        fingerSendFailed = YES;
-    }
-    [nativeFingerIds removeObjectForKey:touch];
-    [lastFingerPoints removeObjectForKey:touch];
-    if (fingerSendFailed && nativeFingerIds.count == 0) {
-        fingerSendFailed = NO;
-        LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
-    }
+    
+    // Moving inward, moving another way, holding, or lifting: put it down now, then send this event.
+    [heldEdgeStarts removeObjectForKey:touch];
+    [heldEdgeTimes removeObjectForKey:touch];
+    [self sendFingerDownWithPointerId:pointerId location:startLocation touch:touch];
+    return YES;
 }
 
 - (void)handleFingerTouch:(UITouch*)touch {
@@ -684,7 +629,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     [lastFingerPoints removeAllObjects];
     [heldEdgeStarts removeAllObjects];
     [heldEdgeTimes removeAllObjects];
-    [pendingLifts removeAllObjects];
 }
 
 - (void)cancelAllNativeTouches {
@@ -694,7 +638,6 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         [lastFingerPoints removeAllObjects];
         [heldEdgeStarts removeAllObjects];
         [heldEdgeTimes removeAllObjects];
-        [pendingLifts removeAllObjects];
         fingerSendFailed = NO;
     }
     penHoverGeneration++;
