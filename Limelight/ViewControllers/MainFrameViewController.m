@@ -43,7 +43,7 @@ static NSString* const kGameStreamEndOfServiceURL = @"https://github.com/moonlig
 static NSString* const kTroubleshootingURL = @"https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting";
 
 #if !TARGET_OS_TV
-@interface MainFrameViewController () <HostsGridDelegate, AppsViewControllerDelegate>
+@interface MainFrameViewController () <HostsGridDelegate, AppsViewControllerDelegate, UIGestureRecognizerDelegate>
 @end
 #endif
 
@@ -71,6 +71,9 @@ static NSString* const kTroubleshootingURL = @"https://github.com/moonlight-stre
     BOOL _browsing;
     BOOL _hasAppeared;
     CGSize _sizeWhenHidden;
+    // Swiping in from the leading edge opens Settings, as the old slide-out drawer did
+    UIScreenEdgePanGestureRecognizer* _settingsSwipe;
+    BOOL _settingsSwipeFired;
 #endif
 #if DEBUG
     BOOL _sampleData;
@@ -213,6 +216,11 @@ static NSMutableSet* hostList;
                     [self hideLoadingFrame: nil];
                     return;
                 }
+                if ([self isStreaming]) {
+                    // A stream started meanwhile (from the cached list); don't pull it out from under it
+                    [self hideLoadingFrame:nil];
+                    return;
+                }
 
                 UIAlertController* applistAlert = [UIAlertController alertControllerWithTitle:@"Connection interrupted"
                                                                                       message:appListResp.statusMessage
@@ -242,6 +250,16 @@ static NSMutableSet* hostList;
             });
         }
     });
+}
+
+// Whether the stream screen is up. Work that finishes in the background must not pop or cover it.
+- (BOOL)isStreaming {
+#if TARGET_OS_TV
+    return NO;
+#else
+    UIViewController* top = self.navigationController.topViewController;
+    return top != nil && top != self && ![top isKindOfClass:[AppsViewController class]];
+#endif
 }
 
 - (void)endAppsRefreshing {
@@ -334,6 +352,11 @@ static NSMutableSet* hostList;
 }
 
 - (void)showHostSelectionView {
+    if ([self isStreaming]) {
+        // Something that finished in the background wants the Computers screen, but a stream
+        // started meanwhile. Leave it, and what it returns to, alone.
+        return;
+    }
 #if TARGET_OS_TV
     // Remove the menu button intercept to allow the app to exit
     // when at the host selection view.
@@ -421,12 +444,30 @@ static NSMutableSet* hostList;
         [self alreadyPaired];
         return;
     }
+#if DEBUG
+    if (ML_SAMPLE_DATA && host.state == StateOnline && host.pairState == PairStatePaired) {
+        // A sample computer without a list yet gets its made-up one, without the network
+        host.appList = [self sampleAppListForHost:host];
+        [self alreadyPaired];
+        return;
+    }
+#endif
 
     [self showLoadingFrameWithText:[NSString stringWithFormat:@"Connecting to %@…", host.name] completion:^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            // Wait for the PC's status to be known
-            while (host.state == StateUnknown) {
+            // Wait for the PC's status to be known, but not forever: discovery may have stopped
+            // (the app went to the background), and the card would then never go away
+            for (int waited = 0; host.state == StateUnknown && waited < 30; waited++) {
                 sleep(1);
+            }
+            if (host.state == StateUnknown) {
+                Log(LOG_W, @"Gave up waiting for the state of %@", host.name);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self hideLoadingFrame:^{
+                        [self showHostSelectionView];
+                    }];
+                });
+                return;
             }
 
             // Don't bother polling if the server is already offline
@@ -452,6 +493,11 @@ static NSMutableSet* hostList;
                 Log(LOG_W, @"Failed to get server info: %@", serverInfoResp.statusMessage);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (host != self->_selectedHost) {
+                        [self hideLoadingFrame:nil];
+                        return;
+                    }
+                    if ([self isStreaming]) {
+                        // A stream started meanwhile (from the cached list); don't pull it out from under it
                         [self hideLoadingFrame:nil];
                         return;
                     }
@@ -656,9 +702,19 @@ static NSMutableSet* hostList;
     NSMutableArray<UIMenuElement*>* help = [NSMutableArray array];
 
     if (host.state == StateOnline && host.pairState == PairStatePaired) {
-        [primary addObject:[UIAction actionWithTitle:@"Open" image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil handler:^(__kindof UIAction* action) {
+        // Both ways in, the one a tap does first
+        UIAction* apps = [UIAction actionWithTitle:@"Show Apps" image:[UIImage systemImageNamed:@"square.grid.2x2"] identifier:nil handler:^(__kindof UIAction* action) {
             [self hostClicked:host view:view];
-        }]];
+        }];
+        UIAction* desktop = [UIAction actionWithTitle:@"Connect to Desktop" image:[UIImage systemImageNamed:@"display"] identifier:nil handler:^(__kindof UIAction* action) {
+            [self connectToDesktopOfHost:host view:view];
+        }];
+        if (HostCardActions.tapActionIsDesktop) {
+            [primary addObjectsFromArray:@[desktop, apps]];
+        }
+        else {
+            [primary addObjectsFromArray:@[apps, desktop]];
+        }
         [primary addObject:[UIAction actionWithTitle:@"View All Apps" image:[UIImage systemImageNamed:@"eye"] identifier:nil handler:^(__kindof UIAction* action) {
             [self showAllAppsForHost:host view:view];
         }]];
@@ -742,6 +798,109 @@ static NSMutableSet* hostList;
     sheet.popoverPresentationController.sourceRect = view.bounds;
     [[self activeViewController] presentViewController:sheet animated:YES completion:nil];
 }
+
+#pragma mark - Connecting to a computer's desktop
+
+// A computer's desktop is its app named Desktop, which Sunshine sets up by default
+- (TemporaryApp*)desktopAppForHost:(TemporaryHost*)host {
+    for (TemporaryApp* app in host.appList) {
+        NSString* name = [app.name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name != nil && [name caseInsensitiveCompare:@"Desktop"] == NSOrderedSame) {
+            return app;
+        }
+    }
+    return nil;
+}
+
+// Streams the computer's desktop without opening its apps. Leaving the stream comes back here,
+// because the navigation stack returns to the screen a stream was started from. This doesn't
+// select the computer (_selectedHost), so coming back doesn't open its apps either.
+- (void)connectToDesktopOfHost:(TemporaryHost*)host view:(UIView*)view {
+    if (host.state != StateOnline || host.pairState != PairStatePaired) {
+        // Pairing, waking, and waiting for a computer's state work as a tap always has
+        [self hostClicked:host view:view];
+        return;
+    }
+
+    TemporaryApp* desktop = [self desktopAppForHost:host];
+    if (desktop != nil) {
+        [self startDesktop:desktop view:view];
+        return;
+    }
+
+    // The list isn't loaded yet, or it was saved before the computer had a Desktop app: ask for it
+    [self disableNavigation];
+    [self showLoadingFrameWithText:[NSString stringWithFormat:@"Connecting to %@…", host.name] completion:^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            AppListResponse* appListResp = nil;
+            NSSet* sampleList = nil;
+            if (ML_SAMPLE_DATA) {
+#if DEBUG
+                // Sample computers take a moment, as a real one would, then answer from memory
+                sleep(1);
+                sampleList = [self sampleAppListForHost:host];
+#endif
+            }
+            else {
+                // Exempt this host from discovery while handling the applist query
+                [self->_discMan pauseDiscoveryForHost:host];
+                appListResp = [ConnectionHelper getAppListForHost:host];
+                [self->_discMan resumeDiscoveryForHost:host];
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (sampleList != nil) {
+                    host.appList = sampleList;
+                }
+                else if (appListResp == nil || ![appListResp isStatusOk] || [appListResp getAppList] == nil) {
+                    Log(LOG_W, @"Failed to get applist for the desktop: %@", appListResp.statusMessage);
+                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Couldn't connect to %@", host.name]
+                                                                                   message:appListResp.statusMessage
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [Utils addHelpOptionToDialog:alert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [self hideLoadingFrame:^{
+                        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+                    }];
+                    return;
+                }
+                else {
+                    [self updateApplist:[appListResp getAppList] forHost:host];
+                }
+
+                TemporaryApp* found = [self desktopAppForHost:host];
+                [self hideLoadingFrame:^{
+                    if (found != nil) {
+                        [self startDesktop:found view:view];
+                    }
+                    else {
+                        [self showNoDesktopForHost:host view:view];
+                    }
+                }];
+            });
+        });
+    }];
+}
+
+// Starts the desktop by the rules the app grid uses: resume it if it's running, and ask first if
+// another app is running
+- (void)startDesktop:(TemporaryApp*)desktop view:(UIView*)view {
+    Log(LOG_I, @"Connecting to the desktop of %@", desktop.host.name);
+    [self appClicked:desktop view:view];
+}
+
+- (void)showNoDesktopForHost:(TemporaryHost*)host view:(UIView*)view {
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ has no desktop to connect to", host.name]
+                                                                   message:@"Moonlight connects to a computer's desktop through its app named Desktop, and this computer doesn't share one. Add it in Sunshine, or choose one of the apps it does share."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertAction* apps = [UIAlertAction actionWithTitle:@"Show Apps" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+        [self hostClicked:host view:view];
+    }];
+    [alert addAction:apps];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    alert.preferredAction = apps;
+    [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+}
 #endif
 
 - (void) addHostClicked {
@@ -816,17 +975,66 @@ static NSMutableSet* hostList;
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* streamSettings = [dataMan getSettings];
 
-    _streamConfig.frameRate = [streamSettings.framerate intValue];
-    if (@available(iOS 10.3, *)) {
-        // Don't stream more FPS than the display can show
-        if (_streamConfig.frameRate > [UIScreen mainScreen].maximumFramesPerSecond) {
-            _streamConfig.frameRate = (int)[UIScreen mainScreen].maximumFramesPerSecond;
-            Log(LOG_W, @"Clamping FPS to maximum refresh rate: %d", _streamConfig.frameRate);
-        }
+    // Stored settings mark Automatic with zero. Turn those into real values here, for the window
+    // the stream will fill as it's held now, so nothing after this sees a zero.
+    int storedFrameRate = [streamSettings.framerate intValue];
+    int storedWidth = [streamSettings.width intValue];
+    int storedHeight = [streamSettings.height intValue];
+    BOOL automaticSize = storedWidth <= 0 || storedHeight <= 0;
+    BOOL automaticFrameRate = storedFrameRate <= 0;
+#if DEBUG
+    if (ML_SAMPLE_DATA && [[[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleResolution"] isEqualToString:@"automatic"]) {
+        // Check Automatic without changing the saved settings
+        storedWidth = storedHeight = storedFrameRate = 0;
+        automaticSize = automaticFrameRate = YES;
     }
+#endif
+#if TARGET_OS_TV
+    UIScreen* screen = [UIScreen mainScreen];
+    _streamConfig.frameRate = automaticFrameRate ? (int)MAX(30, screen.maximumFramesPerSecond) : storedFrameRate;
+    if (automaticSize) {
+        // The Apple TV's settings have no Automatic; if a zero gets here, use the display's size
+        _streamConfig.width = (int)MAX(screen.nativeBounds.size.width, screen.nativeBounds.size.height);
+        _streamConfig.height = (int)MIN(screen.nativeBounds.size.width, screen.nativeBounds.size.height);
+    }
+    else {
+        _streamConfig.width = storedWidth;
+        _streamConfig.height = storedHeight;
+    }
+#else
+    UIWindow* window = [self streamWindow];
+    UIScreen* screen = window.windowScene.screen;
+    if (screen != nil) {
+        _streamConfig.frameRate = (int)[AutoStreamSize frameRateWithStored:storedFrameRate screen:screen];
+    }
+    else {
+        _streamConfig.frameRate = automaticFrameRate ? 60 : storedFrameRate;
+    }
+    if (automaticSize && window != nil) {
+        CGSize size = [AutoStreamSize pixelSizeWithWindow:window hostPlatform:app.host.hostPlatform];
+        _streamConfig.width = (int)size.width;
+        _streamConfig.height = (int)size.height;
+    }
+    else if (automaticSize) {
+        // No window to measure (shouldn't happen): the old default
+        _streamConfig.width = 1280;
+        _streamConfig.height = 720;
+    }
+    else {
+        _streamConfig.width = storedWidth;
+        _streamConfig.height = storedHeight;
+    }
+#endif
+    _streamConfig.automaticResolution = automaticSize;
+    _streamConfig.automaticFrameRate = automaticFrameRate;
 
-    _streamConfig.height = [streamSettings.height intValue];
-    _streamConfig.width = [streamSettings.width intValue];
+    // Don't stream more FPS than the display can show
+    if (_streamConfig.frameRate > screen.maximumFramesPerSecond && screen.maximumFramesPerSecond > 0) {
+        _streamConfig.frameRate = (int)screen.maximumFramesPerSecond;
+        Log(LOG_W, @"Clamping FPS to maximum refresh rate: %d", _streamConfig.frameRate);
+    }
+    Log(LOG_I, @"Streaming at %dx%d, %d FPS%@%@", _streamConfig.width, _streamConfig.height, _streamConfig.frameRate,
+        automaticSize ? @" (Automatic size)" : @"", automaticFrameRate ? @" (Automatic frame rate)" : @"");
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD
     struct utsname systemInfo;
@@ -839,6 +1047,15 @@ static NSMutableSet* hostList;
 #endif
 
     _streamConfig.bitRate = [streamSettings.bitrate intValue];
+#if !TARGET_OS_TV
+    if (automaticSize || automaticFrameRate) {
+        // The stored bitrate was chosen for whatever size was current when it was set. An
+        // Automatic stream gets the bitrate Settings suggests for the size and rate it really has.
+        _streamConfig.bitRate = (int)[SettingsBitrate suggestedKbpsForWidth:_streamConfig.width
+                                                                      height:_streamConfig.height
+                                                                   frameRate:_streamConfig.frameRate];
+    }
+#endif
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     _streamConfig.useFramePacing = streamSettings.useFramePacing;
@@ -908,17 +1125,24 @@ static NSMutableSet* hostList;
 #endif
 }
 
+#if !TARGET_OS_TV
+// The window the stream will fill: this screen's, or the app's when this one isn't showing
+- (UIWindow*)streamWindow {
+    UIWindow* window = self.view.window ?: self.navigationController.view.window;
+    if (window == nil) {
+        window = ((AppDelegate*)[UIApplication sharedApplication].delegate).window;
+    }
+    return window;
+}
+#endif
+
 #pragma mark - What an app's menu does
 
 // Starts a stream of the app, or resumes it if it's the one running
 - (void)streamApp:(TemporaryApp*)app {
 #if DEBUG
     if (ML_SAMPLE_DATA) {
-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Nothing to stream"
-                                                                       message:@"This is a sample app on a sample computer."
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+        [self showSampleStreamForApp:app];
         return;
     }
 #endif
@@ -931,6 +1155,19 @@ static NSMutableSet* hostList;
 // Quits the app running on the computer, then starts app unless app is the one that was running
 - (void)quitRunningApp:(TemporaryApp*)currentApp thenStartApp:(TemporaryApp*)app {
     Log(LOG_I, @"Quitting application: %@", currentApp.name);
+#if DEBUG
+    if (ML_SAMPLE_DATA) {
+        // Sample computers quit at once, without the network
+        app.host.currentGame = @"0";
+        if ([app.id isEqualToString:currentApp.id]) {
+            [self updateAppsForHost:app.host];
+        }
+        else {
+            [self showSampleStreamForApp:app];
+        }
+        return;
+    }
+#endif
     [_appManager stopRetrieving];
     [self showLoadingFrameWithText:[NSString stringWithFormat:@"Quitting %@…", currentApp.name] completion:^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -1311,9 +1548,63 @@ static NSMutableSet* hostList;
                                                                 action:@selector(showSettings)];
     settings.accessibilityLabel = @"Settings";
     self.navigationItem.rightBarButtonItems = @[add, settings];
+
+    // Swiping in from the leading edge opens Settings. Only this screen has the gesture: on the
+    // Apps screen that edge is the swipe back.
+    _settingsSwipe = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSettingsSwipe:)];
+    _settingsSwipe.delegate = self;
+    [self updateSettingsSwipeEdge];
+    [self.view addGestureRecognizer:_settingsSwipe];
+    // A swipe from the edge is the swipe, not the start of a scroll
+    [self.collectionView.panGestureRecognizer requireGestureRecognizerToFail:_settingsSwipe];
+    [self registerForTraitChanges:@[UITraitLayoutDirection.class] withAction:@selector(updateSettingsSwipeEdge)];
+}
+
+- (void)updateSettingsSwipeEdge {
+    BOOL rightToLeft = self.traitCollection.layoutDirection == UITraitEnvironmentLayoutDirectionRightToLeft;
+    _settingsSwipe.edges = rightToLeft ? UIRectEdgeRight : UIRectEdgeLeft;
+}
+
+// Opens Settings once the swipe has clearly started across the screen, rather than at the first
+// touch near the edge
+- (void)handleSettingsSwipe:(UIScreenEdgePanGestureRecognizer*)swipe {
+    switch (swipe.state) {
+        case UIGestureRecognizerStateBegan:
+            _settingsSwipeFired = NO;
+            break;
+        case UIGestureRecognizerStateChanged:
+        case UIGestureRecognizerStateEnded: {
+            if (_settingsSwipeFired) {
+                break;
+            }
+            CGFloat direction = swipe.edges == UIRectEdgeRight ? -1 : 1;
+            CGFloat distance = [swipe translationInView:self.view].x * direction;
+            CGFloat speed = [swipe velocityInView:self.view].x * direction;
+            if (distance > 48 || (distance > 16 && speed > 500)) {
+                _settingsSwipeFired = YES;
+                [self showSettings];
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == _settingsSwipe) {
+        // Not while something covers this screen, such as the waiting card or an alert
+        return self.navigationController.topViewController == self && self.presentedViewController == nil
+            && self.navigationController.presentedViewController == nil && !_loadingFrame.isShown;
+    }
+    return YES;
 }
 
 - (void)showSettings {
+    if (self.navigationController.presentedViewController != nil || self.presentedViewController != nil) {
+        // Already showing (the gear, the swipe, and Command-comma can all ask), or something else is up
+        return;
+    }
     UIViewController* settings = [ModernSettings makeViewController];
     settings.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
     [self presentViewController:settings animated:YES completion:nil];
@@ -1336,7 +1627,23 @@ static NSMutableSet* hostList;
 #pragma mark - HostsGridDelegate
 
 - (void)hostsGrid:(HostsGrid *)grid didSelectHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
-    [self hostClicked:host view:sourceView];
+    // Only an online, paired computer can go straight to its desktop; the rest pair, wake, or
+    // wait for their state as before
+    if (HostCardActions.tapActionIsDesktop && host.state == StateOnline && host.pairState == PairStatePaired) {
+        [self connectToDesktopOfHost:host view:sourceView];
+    }
+    else {
+        [self hostClicked:host view:sourceView];
+    }
+}
+
+- (void)hostsGrid:(HostsGrid *)grid didChooseAction:(HostCardAction)action forHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
+    if (action == HostCardActionDesktop) {
+        [self connectToDesktopOfHost:host view:sourceView];
+    }
+    else {
+        [self hostClicked:host view:sourceView];
+    }
 }
 
 - (UIMenu *)hostsGrid:(HostsGrid *)grid menuForHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
@@ -1589,8 +1896,9 @@ static NSMutableSet* hostList;
     if (_sampleData) {
         NSString* screen = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleScreen"];
         if ([screen isEqualToString:@"apps"]) {
-            for (TemporaryHost* host in [[hostList allObjects] sortedArrayUsingSelector:@selector(compareName:)]) {
-                if (host.state == StateOnline && host.pairState == PairStatePaired) {
+            // The computer with box art and a running app
+            for (TemporaryHost* host in hostList) {
+                if ([host.uuid isEqualToString:@"sample-living-room"]) {
                     [self hostClicked:host view:nil];
                     break;
                 }
@@ -1984,7 +2292,11 @@ static NSMutableSet* hostList;
 #if DEBUG
 // Launch with -MLSampleData YES to see made-up computers in every state, or -MLSampleData empty
 // to see the empty screen. Add -MLSampleScreen apps to open a computer's apps, or
-// -MLSampleScreen loading to see the loading card. Nothing is saved, and discovery stays off.
+// -MLSampleScreen loading to see the loading card. Starting an app pushes a stand-in stream
+// screen (HostsSampleStream.swift) that leaves the way the real one does; -MLSampleResolution
+// automatic streams as if the stored resolution and frame rate were Automatic, and
+// -MLSampleStream fixed or automatic picks which orientations it allows. Nothing is saved, and
+// discovery stays off.
 - (NSArray<TemporaryHost*>*)makeSampleHosts {
     NSMutableArray<TemporaryHost*>* hosts = [NSMutableArray array];
 
@@ -2008,22 +2320,78 @@ static NSMutableSet* hostList;
     TemporaryHost* laptop = makeHost(@"Den Laptop", @"sample-den", StateOffline, PairStateUnpaired);
     laptop.mac = nil;
 
-    NSArray<NSString*>* names = @[@"Desktop", @"Big Picture", @"Racing Circuit", @"Star Pilot", @"Puzzle Garden",
-                                  @"Harvest Valley", @"Platform Hero Deluxe Edition", @"Empires of the Ancient Sea",
-                                  @"Night Drive", @"Tower Builder"];
+    paired.appList = [self sampleAppListForHost:paired];
+    paired.currentGame = @"4"; // Star Pilot is running
+
+    // Paired computers for the desktop: one without a Desktop app, one whose list isn't loaded yet
+    TemporaryHost* gameRoom = makeHost(@"Game Room PC", @"sample-game-room", StateOnline, PairStatePaired);
+    gameRoom.hostPlatform = @"windows";
+    gameRoom.appList = [self sampleAppListForHost:gameRoom];
+    gameRoom.currentGame = @"0";
+    TemporaryHost* attic = makeHost(@"Attic PC", @"sample-attic", StateOnline, PairStatePaired);
+    attic.hostPlatform = @"linux";
+    attic.currentGame = @"0";
+
+    return hosts;
+}
+
+// Sample computers' app lists. Living Room PC has a Desktop app; Game Room PC doesn't; Attic PC
+// starts with no list, so connecting to its desktop has to load one first.
+- (NSSet*)sampleAppListForHost:(TemporaryHost*)host {
+    NSArray<NSString*>* names;
+    if ([host.uuid isEqualToString:@"sample-living-room"]) {
+        names = @[@"Desktop", @"Big Picture", @"Racing Circuit", @"Star Pilot", @"Puzzle Garden",
+                  @"Harvest Valley", @"Platform Hero Deluxe Edition", @"Empires of the Ancient Sea",
+                  @"Night Drive", @"Tower Builder"];
+    }
+    else if ([host.uuid isEqualToString:@"sample-game-room"]) {
+        names = @[@"Big Picture", @"Racing Circuit", @"Night Drive"];
+    }
+    else if ([host.uuid isEqualToString:@"sample-attic"]) {
+        names = @[@" desktop ", @"Steam"];
+    }
+    else {
+        return [NSSet set];
+    }
     NSMutableSet* apps = [NSMutableSet set];
     for (NSUInteger i = 0; i < names.count; i++) {
         TemporaryApp* app = [[TemporaryApp alloc] init];
         app.id = [NSString stringWithFormat:@"%lu", (unsigned long)(i + 1)];
         app.name = names[i];
-        app.host = paired;
+        app.host = host;
         app.hidden = [app.name isEqualToString:@"Tower Builder"];
         [apps addObject:app];
     }
-    paired.appList = apps;
-    paired.currentGame = @"4"; // Star Pilot is running
+    return apps;
+}
 
-    return hosts;
+// A stand-in stream screen, pushed the way the real one is, so going in and out of a stream can be
+// checked without a computer. -MLSampleStream fixed makes it a fixed-resolution (landscape-only)
+// stream; otherwise it follows the stored resolution, like the real one.
+- (void)showSampleStreamForApp:(TemporaryApp*)app {
+#if TARGET_OS_TV
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Nothing to stream"
+                                                                   message:@"This is a sample app on a sample computer."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+#else
+    [self prepareToStreamApp:app];
+    NSString* kind = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleStream"];
+    BOOL follows = _streamConfig.automaticResolution && ![kind isEqualToString:@"fixed"];
+    if ([kind isEqualToString:@"automatic"]) {
+        follows = YES;
+    }
+    Log(LOG_I, @"Sample stream of %@ at %dx%d, %d FPS, %d kbps", app.name, _streamConfig.width, _streamConfig.height,
+        _streamConfig.frameRate, _streamConfig.bitRate);
+    // The computer now reports this app running, as a real one would after the stream
+    app.host.currentGame = app.id;
+    [self stopBrowsing];
+    UIViewController* stream = [HostsSampleStreamViewController makeWithAppName:app.name
+                                                                     streamSize:CGSizeMake(_streamConfig.width, _streamConfig.height)
+                                                                 followsDisplay:follows];
+    [self.navigationController pushViewController:stream animated:YES];
+#endif
 }
 
 // Made-up box art: a gradient with a few shapes, so the grid shows art next to placeholders

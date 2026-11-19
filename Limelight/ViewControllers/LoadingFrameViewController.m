@@ -13,6 +13,7 @@
     BOOL presented;
 #if !TARGET_OS_TV
     UILabel* _statusLabel;
+    NSUInteger _showAttempt;
 #endif
 };
 
@@ -101,15 +102,50 @@
         [self loadViewIfNeeded];
         self.statusText = self.statusText;
 #endif
+#if !TARGET_OS_TV
+        // The work waiting on the card runs once: when the card is up, or without it if UIKit
+        // turns the presentation down (as it can while the screen under it is still moving, such
+        // as when the stream screen leaves). Its completion never runs then, and the card would
+        // stay "shown" forever, holding up every later card.
+        NSUInteger attempt = ++_showAttempt;
+        __block BOOL ran = NO;
+        void (^runOnce)(void) = ^{
+            if (!ran) {
+                ran = YES;
+                if (completion) {
+                    completion();
+                }
+            }
+        };
+#endif
         [[self activeViewController] presentViewController:self animated:NO completion:^{
             Log(LOG_I, @"Loading frame presenting complete");
 #if !TARGET_OS_TV
+            if (!self->presented || attempt != self->_showAttempt) {
+                // It came up late, after the work went on without it or was finished
+                [self dismissViewControllerAnimated:NO completion:nil];
+                return;
+            }
             UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self->_statusLabel);
-#endif
+            runOnce();
+#else
             if (completion) {
                 completion();
             }
+#endif
         }];
+#if !TARGET_OS_TV
+        if (self.presentingViewController == nil && !self.isBeingPresented) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (attempt == self->_showAttempt && self.presentingViewController == nil && !ran) {
+                    Log(LOG_W, @"Loading frame couldn't be presented; going on without it");
+                    self->presented = NO;
+                    self->_showAttempt++;
+                    runOnce();
+                }
+            });
+        }
+#endif
     }
     else if (completion) {
         Log(LOG_E, @"Loading frame already shown!");
@@ -118,6 +154,15 @@
 }
 
 - (void)dismissLoadingFrame:(void (^)(void))completion {
+#if !TARGET_OS_TV
+    if (presented && self.presentingViewController == nil && !self.isBeingPresented) {
+        // Something else took the card down (or it hasn't gone up yet): there's nothing to
+        // dismiss, and UIKit wouldn't call back, so go on at once. A late presentation sees the
+        // new attempt number and takes itself down.
+        presented = NO;
+        _showAttempt++;
+    }
+#endif
     if (presented) {
         Log(LOG_I, @"Loading frame hiding start");
         [self dismissViewControllerAnimated:NO completion:^{
