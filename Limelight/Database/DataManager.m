@@ -158,6 +158,12 @@
         NSEntityDescription* entity = [NSEntityDescription entityForName:@"Settings" inManagedObjectContext:_managedObjectContext];
         Settings* settings = [[Settings alloc] initWithEntity:entity insertIntoManagedObjectContext:_managedObjectContext];
         
+        // A new install starts on Automatic resolution and frame rate, which are stored as zeros
+        // and worked out for the display when a stream starts. Existing installs keep theirs.
+        settings.width = @0;
+        settings.height = @0;
+        settings.framerate = @0;
+        
         return settings;
     } else {
         // we should only ever have 1 settings object stored
