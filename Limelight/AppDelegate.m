@@ -7,7 +7,8 @@
 //
 
 #import "AppDelegate.h"
-#if DEBUG
+#if DEBUG && !TARGET_OS_TV
+// Swift is built only for the iOS target
 #import "Moonlight-Swift.h"
 #endif
 
@@ -26,7 +27,7 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 #endif
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-#if DEBUG
+#if DEBUG && !TARGET_OS_TV
     // Debug-only check of the new Settings screen (-MLShowModernSettings YES)
     [ModernSettings presentAtLaunchIfRequested];
 #endif
