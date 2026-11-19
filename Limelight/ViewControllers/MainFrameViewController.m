@@ -996,6 +996,19 @@ static NSMutableSet* hostList;
 // Quits the app running on the computer, then starts app unless app is the one that was running
 - (void)quitRunningApp:(TemporaryApp*)currentApp thenStartApp:(TemporaryApp*)app {
     Log(LOG_I, @"Quitting application: %@", currentApp.name);
+#if DEBUG
+    if (ML_SAMPLE_DATA) {
+        // Sample computers quit at once, without the network
+        app.host.currentGame = @"0";
+        if ([app.id isEqualToString:currentApp.id]) {
+            [self updateAppsForHost:app.host];
+        }
+        else {
+            [self showSampleStreamForApp:app];
+        }
+        return;
+    }
+#endif
     [_appManager stopRetrieving];
     [self showLoadingFrameWithText:[NSString stringWithFormat:@"Quitting %@…", currentApp.name] completion:^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -1654,8 +1667,9 @@ static NSMutableSet* hostList;
     if (_sampleData) {
         NSString* screen = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleScreen"];
         if ([screen isEqualToString:@"apps"]) {
-            for (TemporaryHost* host in [[hostList allObjects] sortedArrayUsingSelector:@selector(compareName:)]) {
-                if (host.state == StateOnline && host.pairState == PairStatePaired) {
+            // The computer with box art and a running app
+            for (TemporaryHost* host in hostList) {
+                if ([host.uuid isEqualToString:@"sample-living-room"]) {
                     [self hostClicked:host view:nil];
                     break;
                 }
@@ -2049,7 +2063,11 @@ static NSMutableSet* hostList;
 #if DEBUG
 // Launch with -MLSampleData YES to see made-up computers in every state, or -MLSampleData empty
 // to see the empty screen. Add -MLSampleScreen apps to open a computer's apps, or
-// -MLSampleScreen loading to see the loading card. Nothing is saved, and discovery stays off.
+// -MLSampleScreen loading to see the loading card. Starting an app pushes a stand-in stream
+// screen (HostsSampleStream.swift) that leaves the way the real one does; -MLSampleResolution
+// automatic streams as if the stored resolution and frame rate were Automatic, and
+// -MLSampleStream fixed or automatic picks which orientations it allows. Nothing is saved, and
+// discovery stays off.
 - (NSArray<TemporaryHost*>*)makeSampleHosts {
     NSMutableArray<TemporaryHost*>* hosts = [NSMutableArray array];
 
@@ -2073,22 +2091,78 @@ static NSMutableSet* hostList;
     TemporaryHost* laptop = makeHost(@"Den Laptop", @"sample-den", StateOffline, PairStateUnpaired);
     laptop.mac = nil;
 
-    NSArray<NSString*>* names = @[@"Desktop", @"Big Picture", @"Racing Circuit", @"Star Pilot", @"Puzzle Garden",
-                                  @"Harvest Valley", @"Platform Hero Deluxe Edition", @"Empires of the Ancient Sea",
-                                  @"Night Drive", @"Tower Builder"];
+    paired.appList = [self sampleAppListForHost:paired];
+    paired.currentGame = @"4"; // Star Pilot is running
+
+    // Paired computers for the desktop: one without a Desktop app, one whose list isn't loaded yet
+    TemporaryHost* gameRoom = makeHost(@"Game Room PC", @"sample-game-room", StateOnline, PairStatePaired);
+    gameRoom.hostPlatform = @"windows";
+    gameRoom.appList = [self sampleAppListForHost:gameRoom];
+    gameRoom.currentGame = @"0";
+    TemporaryHost* attic = makeHost(@"Attic PC", @"sample-attic", StateOnline, PairStatePaired);
+    attic.hostPlatform = @"linux";
+    attic.currentGame = @"0";
+
+    return hosts;
+}
+
+// Sample computers' app lists. Living Room PC has a Desktop app; Game Room PC doesn't; Attic PC
+// starts with no list, so connecting to its desktop has to load one first.
+- (NSSet*)sampleAppListForHost:(TemporaryHost*)host {
+    NSArray<NSString*>* names;
+    if ([host.uuid isEqualToString:@"sample-living-room"]) {
+        names = @[@"Desktop", @"Big Picture", @"Racing Circuit", @"Star Pilot", @"Puzzle Garden",
+                  @"Harvest Valley", @"Platform Hero Deluxe Edition", @"Empires of the Ancient Sea",
+                  @"Night Drive", @"Tower Builder"];
+    }
+    else if ([host.uuid isEqualToString:@"sample-game-room"]) {
+        names = @[@"Big Picture", @"Racing Circuit", @"Night Drive"];
+    }
+    else if ([host.uuid isEqualToString:@"sample-attic"]) {
+        names = @[@" desktop ", @"Steam"];
+    }
+    else {
+        return [NSSet set];
+    }
     NSMutableSet* apps = [NSMutableSet set];
     for (NSUInteger i = 0; i < names.count; i++) {
         TemporaryApp* app = [[TemporaryApp alloc] init];
         app.id = [NSString stringWithFormat:@"%lu", (unsigned long)(i + 1)];
         app.name = names[i];
-        app.host = paired;
+        app.host = host;
         app.hidden = [app.name isEqualToString:@"Tower Builder"];
         [apps addObject:app];
     }
-    paired.appList = apps;
-    paired.currentGame = @"4"; // Star Pilot is running
+    return apps;
+}
 
-    return hosts;
+// A stand-in stream screen, pushed the way the real one is, so going in and out of a stream can be
+// checked without a computer. -MLSampleStream fixed makes it a fixed-resolution (landscape-only)
+// stream; otherwise it follows the stored resolution, like the real one.
+- (void)showSampleStreamForApp:(TemporaryApp*)app {
+#if TARGET_OS_TV
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Nothing to stream"
+                                                                   message:@"This is a sample app on a sample computer."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+#else
+    [self prepareToStreamApp:app];
+    NSString* kind = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleStream"];
+    BOOL follows = _streamConfig.automaticResolution && ![kind isEqualToString:@"fixed"];
+    if ([kind isEqualToString:@"automatic"]) {
+        follows = YES;
+    }
+    Log(LOG_I, @"Sample stream of %@ at %dx%d, %d FPS, %d kbps", app.name, _streamConfig.width, _streamConfig.height,
+        _streamConfig.frameRate, _streamConfig.bitRate);
+    // The computer now reports this app running, as a real one would after the stream
+    app.host.currentGame = app.id;
+    [self stopBrowsing];
+    UIViewController* stream = [HostsSampleStreamViewController makeWithAppName:app.name
+                                                                     streamSize:CGSizeMake(_streamConfig.width, _streamConfig.height)
+                                                                 followsDisplay:follows];
+    [self.navigationController pushViewController:stream animated:YES];
+#endif
 }
 
 // Made-up box art: a gradient with a few shapes, so the grid shows art next to placeholders
