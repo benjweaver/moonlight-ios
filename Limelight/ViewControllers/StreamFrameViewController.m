@@ -50,8 +50,10 @@
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
-    UIStackView *_hostButtons;
+    NSArray<UIButton*> *_leftHostKeys;   // Nearest the thumb first
+    NSArray<UIButton*> *_rightHostKeys;
     dispatch_queue_t _shortcutQueue;
+    UIImpactFeedbackGenerator *_hostKeyFeedback;
 #endif
 }
 
@@ -216,56 +218,84 @@
 
 #if !TARGET_OS_TV
 // Windows key codes, which the host maps to its own keys (Command and Option on a Mac)
-#define VK_F2 0x71
+#define VK_SPACE 0x20
+#define VK_UP 0x26
 #define VK_D 0x44
+#define VK_Z 0x5A
 #define VK_LWIN 0x5B
+#define VK_F2 0x71
 #define VK_LCONTROL 0xA2
 #define VK_LMENU 0xA4
 
-#define HOST_BUTTON_SIZE 44.0
-#define HOST_BUTTON_MARGIN 8.0
+#define HOST_KEY_SIZE 44.0
+#define HOST_KEY_GAP 8.0
+#define HOST_KEY_ISLAND_REACH 70.0  // Half the Dynamic Island's length along the edge, with a margin
 
-- (UIButton*)hostButtonWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action {
+- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action {
     UIButtonConfiguration* config = [UIButtonConfiguration plainButtonConfiguration];
     config.image = [UIImage systemImageNamed:symbol
                            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
     // Light gray on the black bar: about 10:1 contrast
     config.baseForegroundColor = [UIColor colorWithWhite:0.75 alpha:1.0];
-    UIButton* button = [UIButton buttonWithConfiguration:config primaryAction:nil];
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    button.accessibilityLabel = label;
-    button.showsLargeContentViewer = YES;
-    button.largeContentTitle = label;
-    [NSLayoutConstraint activateConstraints:@[
-        [button.widthAnchor constraintEqualToConstant:HOST_BUTTON_SIZE],
-        [button.heightAnchor constraintEqualToConstant:HOST_BUTTON_SIZE],
-    ]];
-    return button;
+    UIButton* key = [UIButton buttonWithConfiguration:config primaryAction:nil];
+    [key addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [key addTarget:self action:@selector(hostKeyTouched) forControlEvents:UIControlEventTouchDown];
+    key.accessibilityLabel = label;
+    key.showsLargeContentViewer = YES;
+    key.largeContentTitle = label;
+    [key addInteraction:[[UILargeContentViewerInteraction alloc] init]];
+    key.hidden = YES;
+    [self.view addSubview:key];
+    return key;
 }
 
 // A touchscreen can't bring up the host's hidden Dock or menu bar (macOS has no touch gesture for
-// either), so these buttons sit in the black bars beside the picture and send the host's own
-// keyboard shortcuts for them.
-- (void)addHostButtons {
-    if (_hostButtons != nil) {
+// either yet), and system shortcuts need a keyboard. So the black bars around the picture hold
+// keys for them, in two groups, one under each thumb.
+- (void)addHostKeys {
+    if (_leftHostKeys != nil) {
         return;
     }
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
-    _hostButtons = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self hostButtonWithSymbol:@"menubar.rectangle" label:@"Menu Bar" action:@selector(hostMenuBarPressed)],
-        [self hostButtonWithSymbol:@"dock.rectangle" label:@"Show or Hide Dock" action:@selector(hostDockPressed)],
-    ]];
-    _hostButtons.spacing = HOST_BUTTON_MARGIN;
-    _hostButtons.alignment = UIStackViewAlignmentCenter;
-    [_hostButtons addInteraction:[[UILargeContentViewerInteraction alloc] init]];
-    [self.view addSubview:_hostButtons];
-    [self layoutHostButtons];
+    _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    _leftHostKeys = @[
+        [self hostKeyWithSymbol:@"dock.rectangle" label:@"Show or Hide Dock" action:@selector(hostDockPressed)],
+        [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" action:@selector(hostMenuBarPressed)],
+        [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)],
+    ];
+    _rightHostKeys = @[
+        [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" action:@selector(hostSpotlightPressed)],
+        [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" action:@selector(hostMissionControlPressed)],
+        [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" action:@selector(hostUndoPressed)],
+    ];
+    [self layoutHostKeys];
 }
 
-// Puts the buttons in a black bar beside or below the picture, or hides them when the picture
+// Stacks keys upward from the bottom of a side bar, as many as fit under `top`
+- (void)stackHostKeys:(NSArray<UIButton*>*)keys centeredAtX:(CGFloat)x fromBottom:(CGFloat)bottom downTo:(CGFloat)top {
+    CGFloat y = bottom - HOST_KEY_SIZE;
+    for (UIButton* key in keys) {
+        key.hidden = y < top;
+        key.frame = CGRectMake(x - HOST_KEY_SIZE / 2, y, HOST_KEY_SIZE, HOST_KEY_SIZE);
+        y -= HOST_KEY_SIZE + HOST_KEY_GAP;
+    }
+}
+
+// Lays keys out along the bottom bar, away from `fromX` in the direction of `step`
+- (void)rowHostKeys:(NSArray<UIButton*>*)keys fromX:(CGFloat)fromX step:(CGFloat)step centeredAtY:(CGFloat)y limit:(CGFloat)limit {
+    CGFloat x = fromX;
+    for (UIButton* key in keys) {
+        CGFloat left = step > 0 ? x : x - HOST_KEY_SIZE;
+        key.hidden = step > 0 ? left + HOST_KEY_SIZE > limit : left < limit;
+        key.frame = CGRectMake(left, y - HOST_KEY_SIZE / 2, HOST_KEY_SIZE, HOST_KEY_SIZE);
+        x += step * (HOST_KEY_SIZE + HOST_KEY_GAP);
+    }
+}
+
+// Puts the keys in the black bars beside or below the picture, or hides them when the picture
 // fills the screen and there is no unused space.
-- (void)layoutHostButtons {
-    if (_hostButtons == nil) {
+- (void)layoutHostKeys {
+    if (_leftHostKeys == nil) {
         return;
     }
     CGRect bounds = self.view.bounds;
@@ -273,33 +303,46 @@
     CGSize video = [_streamView getVideoAreaSize];
     CGFloat sideBar = (bounds.size.width - video.width) / 2;
     CGFloat bottomBar = (bounds.size.height - video.height) / 2;
-    CGFloat needed = HOST_BUTTON_SIZE + HOST_BUTTON_MARGIN;
-    CGFloat count = _hostButtons.arrangedSubviews.count;
-    CGFloat length = count * HOST_BUTTON_SIZE + (count - 1) * HOST_BUTTON_MARGIN;
+    CGFloat needed = HOST_KEY_SIZE + HOST_KEY_GAP;
     
     if (sideBar >= needed) {
-        // The trailing bar, at the bottom: clear of the Dynamic Island, which sits mid-height
-        _hostButtons.axis = UILayoutConstraintAxisVertical;
-        _hostButtons.frame = CGRectMake(CGRectGetMaxX(bounds) - sideBar + (sideBar - HOST_BUTTON_SIZE) / 2,
-                                        CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_BUTTON_MARGIN) - length,
-                                        HOST_BUTTON_SIZE, length);
-        _hostButtons.hidden = NO;
+        // One group at the bottom of each side bar. On a phone on its side, one bar has the
+        // Dynamic Island or notch at mid-height; keys there stay below it.
+        CGFloat bottom = CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP);
+        CGFloat top = CGRectGetMinY(bounds) + MAX(safe.top, HOST_KEY_GAP);
+        CGFloat belowIsland = CGRectGetMidY(bounds) + HOST_KEY_ISLAND_REACH;
+        UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+        BOOL hasIsland = MAX(safe.left, safe.right) > 40;
+        // The interface's landscape-right is the device turned so its top is on the left
+        BOOL islandLeft = hasIsland && orientation == UIInterfaceOrientationLandscapeRight;
+        BOOL islandRight = hasIsland && orientation == UIInterfaceOrientationLandscapeLeft;
+        [self stackHostKeys:_leftHostKeys centeredAtX:CGRectGetMinX(bounds) + sideBar / 2
+                 fromBottom:bottom downTo:islandLeft ? belowIsland : top];
+        [self stackHostKeys:_rightHostKeys centeredAtX:CGRectGetMaxX(bounds) - sideBar / 2
+                 fromBottom:bottom downTo:islandRight ? belowIsland : top];
     }
     else if (bottomBar - safe.bottom >= needed) {
-        _hostButtons.axis = UILayoutConstraintAxisHorizontal;
-        _hostButtons.frame = CGRectMake(CGRectGetMaxX(bounds) - MAX(safe.right, HOST_BUTTON_MARGIN) - length,
-                                        CGRectGetMaxY(bounds) - bottomBar + (bottomBar - safe.bottom - HOST_BUTTON_SIZE) / 2,
-                                        length, HOST_BUTTON_SIZE);
-        _hostButtons.hidden = NO;
+        CGFloat y = CGRectGetMaxY(bounds) - bottomBar + (bottomBar - safe.bottom) / 2;
+        CGFloat middle = CGRectGetMidX(bounds);
+        [self rowHostKeys:_leftHostKeys fromX:CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_GAP) step:1
+              centeredAtY:y limit:middle - HOST_KEY_GAP];
+        [self rowHostKeys:_rightHostKeys fromX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) step:-1
+              centeredAtY:y limit:middle + HOST_KEY_GAP];
     }
     else {
-        _hostButtons.hidden = YES;
+        for (UIButton* key in [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys]) {
+            key.hidden = YES;
+        }
     }
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    [self layoutHostButtons];
+    [self layoutHostKeys];
+}
+
+- (void)hostKeyTouched {
+    [_hostKeyFeedback impactOccurred];
 }
 
 // Presses the modifiers, taps the key, and releases them, off the main thread
@@ -326,6 +369,22 @@
 - (void)hostMenuBarPressed {
     // Control-F2: Move focus to the menu bar, which also shows it in a full-screen app
     [self sendHostShortcut:VK_F2 modifiers:@[@(VK_LCONTROL)]];
+}
+
+- (void)hostKeyboardPressed {
+    [_streamView toggleKeyboard];
+}
+
+- (void)hostSpotlightPressed {
+    [self sendHostShortcut:VK_SPACE modifiers:@[@(VK_LWIN)]];
+}
+
+- (void)hostMissionControlPressed {
+    [self sendHostShortcut:VK_UP modifiers:@[@(VK_LCONTROL)]];
+}
+
+- (void)hostUndoPressed {
+    [self sendHostShortcut:VK_Z modifiers:@[@(VK_LWIN)]];
 }
 #endif
 
@@ -511,7 +570,7 @@
             self->_scrollView.delaysContentTouches = NO;
         }
         if ([self->_streamView isNativeTouchActive]) {
-            [self addHostButtons];
+            [self addHostKeys];
         }
 #endif
         

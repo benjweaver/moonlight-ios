@@ -34,6 +34,7 @@
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
 - (BOOL) isNativeTouchActive;
 - (CGSize) getVideoAreaSize;
+- (void) toggleKeyboard;
 - (void) cancelAllNativeTouches;
 #endif
 
