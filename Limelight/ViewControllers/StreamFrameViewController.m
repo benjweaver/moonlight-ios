@@ -72,6 +72,7 @@
     dispatch_queue_t _shortcutQueue;
     UIImpactFeedbackGenerator *_hostKeyFeedback;
     BOOL _managesStreamFrame;  // The picture was shrunk to leave a bar for the host keys
+    UIButton *_touchModeKey;
 #endif
 }
 
@@ -108,9 +109,9 @@
     _settings = [[[DataManager alloc] init] getSettings];
     
 #if DEBUG && !TARGET_OS_TV
-    if (self.previewState != nil && self.streamConfig.hostPlatform != nil) {
-        // Host keys come with absolute touch, so the preview turns it on for this screen only
-        _settings.absoluteTouchMode = YES;
+    if (self.previewState != nil) {
+        // The preview starts in Touchscreen mode unless asked for Touchpad, without saving either
+        _settings.absoluteTouchMode = ![[[NSUserDefaults standardUserDefaults] stringForKey:@"MLStreamPreviewTouch"] isEqualToString:@"touchpad"];
     }
 #endif
     
@@ -282,7 +283,7 @@
 #define VK_LCONTROL 0xA2
 
 #define HOST_KEY_SIZE 44.0
-#define HOST_KEY_GAP 8.0
+#define HOST_KEY_GAP 6.0   // Eight keys fit one bar of a phone on its side: 8 x 44 + 7 x 6 = 394 of 403 points
 #define HOST_KEY_ISLAND_REACH 70.0  // Half the Dynamic Island's length along the edge, with a margin
 #define HOST_KEY_BAR (HOST_KEY_SIZE + HOST_KEY_GAP)
 
@@ -292,10 +293,15 @@
 #define HOST_KEYS_BOTTOM @"bottom"     // In a bar kept free along the bottom
 #define HOST_KEYS_SIDE @"side"         // In a bar kept free down the trailing side
 
+// The Touch Mode key shows the mode it's in
+#define TOUCHSCREEN_SYMBOL @"hand.point.up.left"
+#define TOUCHPAD_SYMBOL @"rectangle.and.hand.point.up.left"
+
 - (BOOL)hostHasKeys {
-    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys
+    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys.
+    // Both touch modes get them: the Touch Mode key is the way back from either one.
     NSString* platform = _streamConfig.hostPlatform;
-    return _settings.absoluteTouchMode && ([platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"]);
+    return [platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"];
 }
 
 - (NSString*)hostKeysPlacement {
@@ -358,13 +364,29 @@
 
 - (UIMenu*)hostKeysPlacementMenu {
     NSString* current = [self hostKeysPlacement];
+    __weak StreamFrameViewController* weakSelf = self;
+    
+    // The touch modes come first, so switching is in reach even when the Touch Mode key isn't
+    BOOL absolute = [_streamView isAbsoluteTouchMode];
+    UIAction* touchscreen = [UIAction actionWithTitle:@"Touchscreen" image:[UIImage systemImageNamed:TOUCHSCREEN_SYMBOL]
+                                           identifier:nil handler:^(UIAction* chosen) {
+        [weakSelf setAbsoluteTouchMode:YES];
+    }];
+    touchscreen.state = absolute ? UIMenuElementStateOn : UIMenuElementStateOff;
+    UIAction* touchpad = [UIAction actionWithTitle:@"Touchpad" image:[UIImage systemImageNamed:TOUCHPAD_SYMBOL]
+                                        identifier:nil handler:^(UIAction* chosen) {
+        [weakSelf setAbsoluteTouchMode:NO];
+    }];
+    touchpad.state = absolute ? UIMenuElementStateOff : UIMenuElementStateOn;
+    UIMenu* modes = [UIMenu menuWithTitle:@"Touch Mode" image:nil identifier:nil
+                                  options:UIMenuOptionsDisplayInline children:@[touchscreen, touchpad]];
+    
     NSMutableArray<UIAction*>* choices = [NSMutableArray array];
     NSArray<NSArray<NSString*>*>* options = @[
         @[HOST_KEYS_IN_BARS, @"In the Black Bars", @"rectangle.center.inset.filled"],
         @[HOST_KEYS_BOTTOM, @"Bar Along the Bottom", @"rectangle.bottomthird.inset.filled"],
         @[HOST_KEYS_SIDE, @"Bar Down the Side", @"rectangle.righthalf.inset.filled"],
     ];
-    __weak StreamFrameViewController* weakSelf = self;
     for (NSArray<NSString*>* option in options) {
         UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
                                              handler:^(UIAction* chosen) {
@@ -374,15 +396,97 @@
         action.state = [option[0] isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
         [choices addObject:action];
     }
-    return [UIMenu menuWithTitle:@"Host Keys" children:choices];
+    UIMenu* placements = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                       options:UIMenuOptionsDisplayInline children:choices];
+    return [UIMenu menuWithTitle:@"Host Keys" children:@[modes, placements]];
 }
 
-- (void)hostKeysPlacementChanged {
+- (void)refreshHostKeyMenus {
     UIMenu* menu = [self hostKeysPlacementMenu];
     for (UIButton* key in [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys]) {
         key.menu = menu;
     }
+}
+
+- (void)hostKeysPlacementChanged {
+    [self refreshHostKeyMenus];
     [self applyHostKeysPlacement];
+}
+
+- (void)touchModeKeyPressed {
+    [self setAbsoluteTouchMode:![_streamView isAbsoluteTouchMode]];
+}
+
+// Switches between Touchscreen and Touchpad without leaving the stream, and saves the choice so
+// the next stream starts the same way
+- (void)setAbsoluteTouchMode:(BOOL)absolute {
+    if (absolute == [_streamView isAbsoluteTouchMode]) {
+        return;
+    }
+    [_streamView setAbsoluteTouchMode:absolute];
+    _settings.absoluteTouchMode = absolute;
+    [self updateScrollGestures];
+    [self updateTouchModeKey];
+    [self refreshHostKeyMenus];
+#if DEBUG
+    if (self.previewState != nil) {
+        return;  // The preview leaves the saved settings alone
+    }
+#endif
+    [self saveTouchMode:absolute];
+}
+
+// Writes the stored settings back unchanged except for the touch mode
+- (void)saveTouchMode:(BOOL)absolute {
+    DataManager* dataMan = [[DataManager alloc] init];
+    TemporarySettings* saved = [dataMan getSettings];
+    [dataMan saveSettingsWithBitrate:[saved.bitrate integerValue]
+                           framerate:[saved.framerate integerValue]
+                              height:[saved.height integerValue]
+                               width:[saved.width integerValue]
+                         audioConfig:[saved.audioConfig integerValue]
+                    onscreenControls:[saved.onscreenControls integerValue]
+                       optimizeGames:saved.optimizeGames
+                     multiController:saved.multiController
+                     swapABXYButtons:saved.swapABXYButtons
+                           audioOnPC:saved.playAudioOnPC
+                      preferredCodec:saved.preferredCodec
+                      useFramePacing:saved.useFramePacing
+                           enableHdr:saved.enableHdr
+                      btMouseSupport:saved.btMouseSupport
+                   absoluteTouchMode:absolute
+                        statsOverlay:saved.statsOverlay
+                         pencilAsPen:saved.pencilAsPen
+                       swipeGestures:saved.swipeGestures];
+}
+
+// Zooming and panning the picture (absolute mode only) take their own touches, so they're off
+// whenever touches go to the host natively, and in Touchpad mode, where every finger moves the
+// pointer
+- (void)updateScrollGestures {
+    if (_scrollView == nil) {
+        return;
+    }
+    BOOL allow = [_streamView isAbsoluteTouchMode] && ![_streamView isNativeTouchActive];
+    _scrollView.panGestureRecognizer.enabled = allow;
+    _scrollView.pinchGestureRecognizer.enabled = allow;
+    _scrollView.delaysContentTouches = allow;
+    if (!allow && _scrollView.zoomScale != 1.0) {
+        [_scrollView setZoomScale:1.0 animated:YES];
+    }
+}
+
+- (void)updateTouchModeKey {
+    if (_touchModeKey == nil) {
+        return;
+    }
+    BOOL absolute = [_streamView isAbsoluteTouchMode];
+    UIButtonConfiguration* config = _touchModeKey.configuration;
+    config.image = [UIImage systemImageNamed:absolute ? TOUCHSCREEN_SYMBOL : TOUCHPAD_SYMBOL
+                           withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
+    _touchModeKey.configuration = config;
+    _touchModeKey.accessibilityValue = absolute ? @"Touchscreen" : @"Touchpad";
+    _touchModeKey.largeContentImage = config.image;
 }
 
 - (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers {
@@ -427,12 +531,14 @@
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
     _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)];
+    _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed)];
+    [self updateTouchModeKey];
     NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
     NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
     UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[]];
     if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
-        // System keys under the left thumb, most used nearest it. Nine keys in all: a phone on its
-        // side fits seven in one bar and two below the Dynamic Island in the other.
+        // System keys under the left thumb, most used nearest it. Ten keys in all: a phone on its
+        // side fits eight in one bar and two below the Dynamic Island in the other.
         _leftHostKeys = @[
             // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
             // apps. The focus highlights an icon; Escape puts the Dock away again.
@@ -441,6 +547,7 @@
             // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
             [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control],
             keyboard,
+            _touchModeKey,
             [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control],
             [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command],
         ];
@@ -457,6 +564,7 @@
             [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[]],
             [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command],
             keyboard,
+            _touchModeKey,
             [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command],
             [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command],
         ];
@@ -952,12 +1060,9 @@
         
 #if !TARGET_OS_TV
         // Native multi-touch needs the raw touches, so the zoom and pan gestures have to go
-        if (self->_scrollView != nil && [self->_streamView isNativeTouchActive]) {
-            self->_scrollView.panGestureRecognizer.enabled = NO;
-            self->_scrollView.pinchGestureRecognizer.enabled = NO;
-            self->_scrollView.delaysContentTouches = NO;
-        }
-        if ([self->_streamView isNativeTouchActive]) {
+        [self updateScrollGestures];
+        // In either touch mode, for a host that says what system it runs
+        if ([self hostHasKeys]) {
             [self addHostKeys];
             // The keys are added on top; keep the card above them until the picture shows
             [self showStatusCard];
@@ -1315,8 +1420,10 @@
 //   streaming  a stand-in picture with the statistics panel and the hints
 //   warning    the slow-connection warning in place of the statistics
 //   keyboard   streaming with the keyboard open and a modifier held
+//   switch     streaming, then a switch of touch mode two seconds in
 // -MLStreamPreviewHost macos or windows picks the host (and with it the host keys and the
-// keyboard bar's keys); the default is macos.
+// keyboard bar's keys); the default is macos. -MLStreamPreviewTouch touchpad starts in Touchpad
+// mode rather than Touchscreen. The preview never saves a touch mode.
 + (void)load {
     __block id observer = [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification* note) {
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
@@ -1372,6 +1479,8 @@
 
 - (void)applyPreviewState {
     NSString* state = self.previewState;
+    // StreamView read the saved mode; the preview's own choice wins
+    [_streamView setAbsoluteTouchMode:_settings.absoluteTouchMode];
     if ([state isEqualToString:@"starting"]) {
         [self showStage:[StreamStatusController describeStage:@"RTSP handshake"]];
         return;
@@ -1398,8 +1507,16 @@
     picture.startPoint = CGPointMake(0, 0);
     picture.endPoint = CGPointMake(1, 1);
     [_streamView.layer addSublayer:picture];
+    [self updateScrollGestures];
     [self addHostKeys];
     [self videoContentShown];
+    
+    if ([state isEqualToString:@"switch"]) {
+        // Switch modes partway in, as the Touch Mode key does
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self touchModeKeyPressed];
+        });
+    }
     
     if ([state isEqualToString:@"warning"]) {
         [self connectionStatusUpdate:CONN_STATUS_POOR];

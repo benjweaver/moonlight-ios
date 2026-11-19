@@ -77,6 +77,8 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     BOOL fingerSendFailed;
     BOOL penEraserActive;
     BOOL penSecondaryArmed;
+    NSInteger swipeGestures;          // For an absolute touch handler made after a mode switch
+    BOOL ignoringTouchesUntilLift;    // Touches from before a mode switch are left alone
 #endif
 }
 
@@ -94,6 +96,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 #if !TARGET_OS_TV
     absoluteTouchMode = settings.absoluteTouchMode;
     pencilAsPen = settings.pencilAsPen;
+    swipeGestures = settings.swipeGestures;
     nativeFingerIds = [NSMapTable strongToStrongObjectsMapTable];
     lastFingerPoints = [NSMapTable strongToStrongObjectsMapTable];
 #endif
@@ -111,14 +114,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
 #else
     // iOS uses RelativeTouchHandler or AbsoluteTouchHandler depending on user preference
-    if (settings.absoluteTouchMode) {
-        AbsoluteTouchHandler* absoluteHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
-        absoluteHandler.swipeGestures = settings.swipeGestures;
-        self->touchHandler = absoluteHandler;
-    }
-    else {
-        self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
-    }
+    self->touchHandler = [self makeTouchHandlerForAbsoluteMode:settings.absoluteTouchMode];
     
     onScreenControls = [[OnScreenControls alloc] initWithView:self controllerSup:controllerSupport streamConfig:streamConfig];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
@@ -296,6 +292,70 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 
 - (BOOL)isNativePenActive {
     return pencilAsPen && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) != 0;
+}
+
+- (UIResponder*)makeTouchHandlerForAbsoluteMode:(BOOL)absolute {
+    if (absolute) {
+        AbsoluteTouchHandler* absoluteHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
+        absoluteHandler.swipeGestures = swipeGestures;
+        return absoluteHandler;
+    }
+    return [[RelativeTouchHandler alloc] initWithView:self];
+}
+
+- (BOOL)isAbsoluteTouchMode {
+    return absoluteTouchMode;
+}
+
+// Switches between Touchscreen (absolute) and Touchpad (relative) while streaming. Whatever the
+// old mode has down on the host is let go first, and fingers already on the screen are ignored
+// until they all lift, so the new mode only ever sees whole gestures.
+- (void)setAbsoluteTouchMode:(BOOL)absolute {
+    if (absolute == absoluteTouchMode) {
+        return;
+    }
+    Log(LOG_I, @"Switching to %@ touch mode", absolute ? @"touchscreen" : @"touchpad");
+    
+    // Native fingers and the pen: cancel every contact and end any pen hover
+    [self cancelAllNativeTouches];
+    
+    // The mouse-emulating handler: a touch cancel with no touches left makes either one
+    // release a held button (a touchpad drag, or a touchscreen press or long-press right
+    // click) and stop its timers, so nothing new is pressed later
+    [touchHandler touchesCancelled:[NSSet set] withEvent:nil];
+    
+    absoluteTouchMode = absolute;
+    touchHandler = [self makeTouchHandlerForAbsoluteMode:absolute];
+    ignoringTouchesUntilLift = YES;
+}
+
+// While touches from before a mode switch are down, nothing reaches either touch path. The
+// first event made only of new touches, or the one that lifts the last old one, ends this.
+- (BOOL)shouldIgnoreTouchesForModeSwitch:(UIEvent*)event {
+    if (!ignoringTouchesUntilLift) {
+        return NO;
+    }
+    BOOL allNew = YES;
+    BOOL allLifting = YES;
+    for (UITouch* touch in [event allTouches]) {
+        if (touch.type == UITouchTypeIndirectPointer) {
+            continue;
+        }
+        if (touch.phase != UITouchPhaseBegan) {
+            allNew = NO;
+        }
+        if (touch.phase != UITouchPhaseEnded && touch.phase != UITouchPhaseCancelled) {
+            allLifting = NO;
+        }
+    }
+    if (allNew) {
+        ignoringTouchesUntilLift = NO;
+        return NO;
+    }
+    if (allLifting) {
+        ignoringTouchesUntilLift = NO;
+    }
+    return YES;
 }
 
 // Converts a point in the view to a 0..1 position within the video area. The result is
@@ -741,6 +801,9 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     [self startInteractionTimer];
     
 #if !TARGET_OS_TV
+    if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+        return;
+    }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         // Native touches don't reach the touch handler, but the keyboard gesture still applies
@@ -965,6 +1028,10 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     // Native touches skip the legacy path below, but still count as user interaction
     hasUserInteracted = YES;
     
+    if (((UITouch*)[touches anyObject]).type != UITouchTypeIndirectPointer &&
+        [self shouldIgnoreTouchesForModeSwitch:event]) {
+        return;
+    }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         return;
@@ -1050,6 +1117,9 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     hasUserInteracted = YES;
     
 #if !TARGET_OS_TV
+    if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+        return;
+    }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         return;
@@ -1063,6 +1133,10 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_TV
+    if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+        [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE forTouches:touches withEvent:event];
+        return;
+    }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         return;
