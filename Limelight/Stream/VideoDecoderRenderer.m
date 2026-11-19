@@ -9,6 +9,8 @@
 #import "VideoDecoderRenderer.h"
 #import "StreamView.h"
 
+#include <os/lock.h>
+
 #include <libavcodec/avcodec.h>
 #include <libavcodec/cbs.h>
 #include <libavcodec/cbs_av1.h>
@@ -20,8 +22,11 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
 
 @implementation VideoDecoderRenderer {
-    StreamView* _view;
-    id<ConnectionCallbacks> _callbacks;
+    // Both held weakly, so a renderer still being stopped keeps neither the stream view nor the
+    // screen alive. The view is only used on the main thread; stopNotifying clears _callbacks from
+    // any thread (weak loads and stores are atomic).
+    __weak StreamView* _view;
+    __weak id<ConnectionCallbacks> _callbacks;
     float _streamAspectRatio;
     
     AVSampleBufferDisplayLayer* displayLayer;
@@ -33,7 +38,14 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     NSData *contentLightLevelInfo;
     CMVideoFormatDescriptionRef formatDesc;
     
+    // Guards _displayLink and _stopped. The display link runs on the main thread and pulls frames
+    // from the library while holding it, and stop (on the library's stopping thread) takes it, so
+    // once stop returns no frame is being pulled and none will be: the library can free its queue.
+    os_unfair_lock _renderLock;
     CADisplayLink* _displayLink;
+    BOOL _stopped;
+    // Only on the main thread: a key frame was shown during this display link callback
+    BOOL _showedKeyFrame;
     BOOL framePacing;
 }
 
@@ -81,6 +93,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 {
     self = [super init];
     
+    _renderLock = OS_UNFAIR_LOCK_INIT;
     _view = view;
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
@@ -101,6 +114,11 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
 - (void)start
 {
+    os_unfair_lock_lock(&_renderLock);
+    if (_stopped) {
+        os_unfair_lock_unlock(&_renderLock);
+        return;
+    }
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
     if (@available(iOS 15.0, tvOS 15.0, *)) {
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
@@ -109,6 +127,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         _displayLink.preferredFramesPerSecond = self->frameRate;
     }
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    os_unfair_lock_unlock(&_renderLock);
 }
 
 // TODO: Refactor this
@@ -119,12 +138,20 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
     
+    os_unfair_lock_lock(&_renderLock);
+    if (_stopped) {
+        // The stop's invalidation of the display link is still on its way to the main thread
+        os_unfair_lock_unlock(&_renderLock);
+        return;
+    }
+    
+    _showedKeyFrame = NO;
     while (LiPollNextVideoFrame(&handle, &du)) {
         LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
         
         if (framePacing) {
             // Calculate the actual display refresh rate
-            double displayRefreshRate = 1 / (_displayLink.targetTimestamp - _displayLink.timestamp);
+            double displayRefreshRate = 1 / (sender.targetTimestamp - sender.timestamp);
             
             // Only pace frames if the display refresh rate is >= 90% of our stream frame rate.
             // Battery saver, accessibility settings, or device thermals can cause the actual
@@ -138,11 +165,33 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             }
         }
     }
+    BOOL showedKeyFrame = _showedKeyFrame;
+    os_unfair_lock_unlock(&_renderLock);
+    
+    if (showedKeyFrame) {
+        // Tell our parent VC to hide the progress indicator, outside the lock
+        [_callbacks videoContentShown];
+    }
 }
 
 - (void)stop
 {
-    [_displayLink invalidate];
+    os_unfair_lock_lock(&_renderLock);
+    _stopped = YES;
+    CADisplayLink* displayLink = _displayLink;
+    _displayLink = nil;
+    os_unfair_lock_unlock(&_renderLock);
+    
+    // A display link belongs to the main run loop; let it go there. Until then its callbacks see
+    // _stopped and pull nothing.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [displayLink invalidate];
+    });
+}
+
+- (void)stopNotifying
+{
+    _callbacks = nil;
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -601,8 +650,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         // Ensure the layer is visible now
         self->displayLayer.hidden = NO;
         
-        // Tell our parent VC to hide the progress indicator
-        [self->_callbacks videoContentShown];
+        // The display link callback tells the screen once it has let go of the render lock
+        self->_showedKeyFrame = YES;
     }
     
     // Dereference the buffers
