@@ -816,17 +816,66 @@ static NSMutableSet* hostList;
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* streamSettings = [dataMan getSettings];
 
-    _streamConfig.frameRate = [streamSettings.framerate intValue];
-    if (@available(iOS 10.3, *)) {
-        // Don't stream more FPS than the display can show
-        if (_streamConfig.frameRate > [UIScreen mainScreen].maximumFramesPerSecond) {
-            _streamConfig.frameRate = (int)[UIScreen mainScreen].maximumFramesPerSecond;
-            Log(LOG_W, @"Clamping FPS to maximum refresh rate: %d", _streamConfig.frameRate);
-        }
+    // Stored settings mark Automatic with zero. Turn those into real values here, for the window
+    // the stream will fill as it's held now, so nothing after this sees a zero.
+    int storedFrameRate = [streamSettings.framerate intValue];
+    int storedWidth = [streamSettings.width intValue];
+    int storedHeight = [streamSettings.height intValue];
+    BOOL automaticSize = storedWidth <= 0 || storedHeight <= 0;
+    BOOL automaticFrameRate = storedFrameRate <= 0;
+#if DEBUG
+    if (ML_SAMPLE_DATA && [[[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleResolution"] isEqualToString:@"automatic"]) {
+        // Check Automatic without changing the saved settings
+        storedWidth = storedHeight = storedFrameRate = 0;
+        automaticSize = automaticFrameRate = YES;
     }
+#endif
+#if TARGET_OS_TV
+    UIScreen* screen = [UIScreen mainScreen];
+    _streamConfig.frameRate = automaticFrameRate ? (int)MAX(30, screen.maximumFramesPerSecond) : storedFrameRate;
+    if (automaticSize) {
+        // The Apple TV's settings have no Automatic; if a zero gets here, use the display's size
+        _streamConfig.width = (int)MAX(screen.nativeBounds.size.width, screen.nativeBounds.size.height);
+        _streamConfig.height = (int)MIN(screen.nativeBounds.size.width, screen.nativeBounds.size.height);
+    }
+    else {
+        _streamConfig.width = storedWidth;
+        _streamConfig.height = storedHeight;
+    }
+#else
+    UIWindow* window = [self streamWindow];
+    UIScreen* screen = window.windowScene.screen;
+    if (screen != nil) {
+        _streamConfig.frameRate = (int)[AutoStreamSize frameRateWithStored:storedFrameRate screen:screen];
+    }
+    else {
+        _streamConfig.frameRate = automaticFrameRate ? 60 : storedFrameRate;
+    }
+    if (automaticSize && window != nil) {
+        CGSize size = [AutoStreamSize pixelSizeWithWindow:window hostPlatform:app.host.hostPlatform];
+        _streamConfig.width = (int)size.width;
+        _streamConfig.height = (int)size.height;
+    }
+    else if (automaticSize) {
+        // No window to measure (shouldn't happen): the old default
+        _streamConfig.width = 1280;
+        _streamConfig.height = 720;
+    }
+    else {
+        _streamConfig.width = storedWidth;
+        _streamConfig.height = storedHeight;
+    }
+#endif
+    _streamConfig.automaticResolution = automaticSize;
+    _streamConfig.automaticFrameRate = automaticFrameRate;
 
-    _streamConfig.height = [streamSettings.height intValue];
-    _streamConfig.width = [streamSettings.width intValue];
+    // Don't stream more FPS than the display can show
+    if (_streamConfig.frameRate > screen.maximumFramesPerSecond && screen.maximumFramesPerSecond > 0) {
+        _streamConfig.frameRate = (int)screen.maximumFramesPerSecond;
+        Log(LOG_W, @"Clamping FPS to maximum refresh rate: %d", _streamConfig.frameRate);
+    }
+    Log(LOG_I, @"Streaming at %dx%d, %d FPS%@%@", _streamConfig.width, _streamConfig.height, _streamConfig.frameRate,
+        automaticSize ? @" (Automatic size)" : @"", automaticFrameRate ? @" (Automatic frame rate)" : @"");
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD
     struct utsname systemInfo;
@@ -839,6 +888,15 @@ static NSMutableSet* hostList;
 #endif
 
     _streamConfig.bitRate = [streamSettings.bitrate intValue];
+#if !TARGET_OS_TV
+    if (automaticSize || automaticFrameRate) {
+        // The stored bitrate was chosen for whatever size was current when it was set. An
+        // Automatic stream gets the bitrate Settings suggests for the size and rate it really has.
+        _streamConfig.bitRate = (int)[SettingsBitrate suggestedKbpsForWidth:_streamConfig.width
+                                                                      height:_streamConfig.height
+                                                                   frameRate:_streamConfig.frameRate];
+    }
+#endif
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     _streamConfig.useFramePacing = streamSettings.useFramePacing;
@@ -908,17 +966,24 @@ static NSMutableSet* hostList;
 #endif
 }
 
+#if !TARGET_OS_TV
+// The window the stream will fill: this screen's, or the app's when this one isn't showing
+- (UIWindow*)streamWindow {
+    UIWindow* window = self.view.window ?: self.navigationController.view.window;
+    if (window == nil) {
+        window = ((AppDelegate*)[UIApplication sharedApplication].delegate).window;
+    }
+    return window;
+}
+#endif
+
 #pragma mark - What an app's menu does
 
 // Starts a stream of the app, or resumes it if it's the one running
 - (void)streamApp:(TemporaryApp*)app {
 #if DEBUG
     if (ML_SAMPLE_DATA) {
-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Nothing to stream"
-                                                                       message:@"This is a sample app on a sample computer."
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+        [self showSampleStreamForApp:app];
         return;
     }
 #endif
