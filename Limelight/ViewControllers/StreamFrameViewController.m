@@ -81,7 +81,6 @@
     [super viewDidAppear:animated];
     
 #if !TARGET_OS_TV
-    [[self revealViewController] setPrimaryViewController:self];
 #endif
 }
 

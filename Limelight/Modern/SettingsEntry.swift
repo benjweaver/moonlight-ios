@@ -22,13 +22,13 @@ final class ModernSettings: NSObject {
         return controller
     }
 
+    #if DEBUG
     private static var launchObserver: NSObjectProtocol?
 
     /// For checking the screen in debug builds: with the launch argument
     /// `-MLShowModernSettings YES`, presents Settings as soon as the first scene is active.
     /// `-MLModernSettingsSection audio` (or video, touch, controllers, advanced) scrolls it to a
-    /// section. Only AppDelegate's `#if DEBUG` block calls this. (Swift code can't use `#if DEBUG`
-    /// here yet, because the target doesn't set DEBUG in SWIFT_ACTIVE_COMPILATION_CONDITIONS.)
+    /// section. AppDelegate's `#if DEBUG` block calls this.
     @objc static func presentAtLaunchIfRequested() {
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: "MLShowModernSettings") else { return }
@@ -50,4 +50,5 @@ final class ModernSettings: NSObject {
             }
         }
     }
+    #endif
 }
