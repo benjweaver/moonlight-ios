@@ -43,7 +43,7 @@ static NSString* const kGameStreamEndOfServiceURL = @"https://github.com/moonlig
 static NSString* const kTroubleshootingURL = @"https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting";
 
 #if !TARGET_OS_TV
-@interface MainFrameViewController () <HostsGridDelegate, AppsViewControllerDelegate>
+@interface MainFrameViewController () <HostsGridDelegate, AppsViewControllerDelegate, UIGestureRecognizerDelegate>
 @end
 #endif
 
@@ -71,6 +71,9 @@ static NSString* const kTroubleshootingURL = @"https://github.com/moonlight-stre
     BOOL _browsing;
     BOOL _hasAppeared;
     CGSize _sizeWhenHidden;
+    // Swiping in from the leading edge opens Settings, as the old slide-out drawer did
+    UIScreenEdgePanGestureRecognizer* _settingsSwipe;
+    BOOL _settingsSwipeFired;
 #endif
 #if DEBUG
     BOOL _sampleData;
@@ -1502,9 +1505,63 @@ static NSMutableSet* hostList;
                                                                 action:@selector(showSettings)];
     settings.accessibilityLabel = @"Settings";
     self.navigationItem.rightBarButtonItems = @[add, settings];
+
+    // Swiping in from the leading edge opens Settings. Only this screen has the gesture: on the
+    // Apps screen that edge is the swipe back.
+    _settingsSwipe = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSettingsSwipe:)];
+    _settingsSwipe.delegate = self;
+    [self updateSettingsSwipeEdge];
+    [self.view addGestureRecognizer:_settingsSwipe];
+    // A swipe from the edge is the swipe, not the start of a scroll
+    [self.collectionView.panGestureRecognizer requireGestureRecognizerToFail:_settingsSwipe];
+    [self registerForTraitChanges:@[UITraitLayoutDirection.class] withAction:@selector(updateSettingsSwipeEdge)];
+}
+
+- (void)updateSettingsSwipeEdge {
+    BOOL rightToLeft = self.traitCollection.layoutDirection == UITraitEnvironmentLayoutDirectionRightToLeft;
+    _settingsSwipe.edges = rightToLeft ? UIRectEdgeRight : UIRectEdgeLeft;
+}
+
+// Opens Settings once the swipe has clearly started across the screen, rather than at the first
+// touch near the edge
+- (void)handleSettingsSwipe:(UIScreenEdgePanGestureRecognizer*)swipe {
+    switch (swipe.state) {
+        case UIGestureRecognizerStateBegan:
+            _settingsSwipeFired = NO;
+            break;
+        case UIGestureRecognizerStateChanged:
+        case UIGestureRecognizerStateEnded: {
+            if (_settingsSwipeFired) {
+                break;
+            }
+            CGFloat direction = swipe.edges == UIRectEdgeRight ? -1 : 1;
+            CGFloat distance = [swipe translationInView:self.view].x * direction;
+            CGFloat speed = [swipe velocityInView:self.view].x * direction;
+            if (distance > 48 || (distance > 16 && speed > 500)) {
+                _settingsSwipeFired = YES;
+                [self showSettings];
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == _settingsSwipe) {
+        // Not while something covers this screen, such as the waiting card or an alert
+        return self.navigationController.topViewController == self && self.presentedViewController == nil
+            && self.navigationController.presentedViewController == nil && !_loadingFrame.isShown;
+    }
+    return YES;
 }
 
 - (void)showSettings {
+    if (self.navigationController.presentedViewController != nil || self.presentedViewController != nil) {
+        // Already showing (the gear, the swipe, and Command-comma can all ask), or something else is up
+        return;
+    }
     UIViewController* settings = [ModernSettings makeViewController];
     settings.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
     [self presentViewController:settings animated:YES completion:nil];
