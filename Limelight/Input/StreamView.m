@@ -511,8 +511,15 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
     [lastFingerPoints setObject:[NSValue valueWithCGPoint:location] forKey:touch];
     
+    // Send the finger's size so the host can hit-test it as an area, not a single point. UIKit
+    // only reports a radius, so the contact is a circle; the host treats a zero minor axis that way.
+    float contactArea = 0.0f;
+    CGSize videoSize = [self getVideoAreaSize];
+    if (type != LI_TOUCH_EVENT_UP && videoSize.width > 0) {
+        contactArea = MIN(MAX((float)(touch.majorRadius * 2 / videoSize.width), 0.0f), 1.0f);
+    }
     int err = LiSendTouchEvent(type, pointerId.unsignedIntValue, location.x, location.y,
-                               0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+                               0.0f, contactArea, 0.0f, LI_ROT_UNKNOWN);
     if (err < 0 && type != LI_TOUCH_EVENT_MOVE) {
         // The queue was full and a reliable event got dropped, so the host may think a
         // contact is still down. Clear everything once our fingers are up.
