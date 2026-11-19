@@ -84,7 +84,9 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
      interactionDelegate:(id<UserInteractionDelegate>)interactionDelegate
                   config:(StreamConfiguration*)streamConfig {
     self->interactionDelegate = interactionDelegate;
+#if !TARGET_OS_TV
     self->hostConfig = streamConfig;
+#endif
     self->streamAspectRatio = (float)streamConfig.width / (float)streamConfig.height;
     
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
@@ -791,42 +793,36 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         keyInputField.delegate = self;
         keyInputField.text = @"0";
 #if !TARGET_OS_TV
-        // Prepare the toolbar above the keyboard for more options
-        UIToolbar *customToolbarView = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
-        
-        UIBarButtonItem *doneBarButton = [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO];
-        UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-        UIColor* keyColor = [UIColor blackColor];
+        // The bar above the keyboard holds the keys a touch keyboard lacks
         SEL clicked = @selector(toolbarButtonClicked:);
+        UIButton* doneKey = [self createKeyWithSymbol:@"keyboard.chevron.compact.down" imageNamed:nil label:@"Done" action:clicked keyCode:0x00 isToggleable:NO];
+        NSArray<UIButton*>* keys;
         if ([hostConfig.hostPlatform isEqualToString:@"macos"]) {
             // A Mac's own modifier keys, in the order of its keyboard. The key codes are the same:
             // the host maps the Windows key to Command and Alt to Option.
-            [customToolbarView setItems:@[
-                doneBarButton,
-                [self createButtonWithImageNamed:@"sf:escape" backgroundColor:keyColor target:self action:clicked keyCode:0x1B isToggleable:NO],
-                [self createButtonWithImageNamed:@"sf:arrow.right.to.line" backgroundColor:keyColor target:self action:clicked keyCode:0x09 isToggleable:NO],
-                [self createButtonWithImageNamed:@"sf:shift" backgroundColor:keyColor target:self action:clicked keyCode:0xA0 isToggleable:YES],
-                [self createButtonWithImageNamed:@"sf:control" backgroundColor:keyColor target:self action:clicked keyCode:0xA2 isToggleable:YES],
-                [self createButtonWithImageNamed:@"sf:option" backgroundColor:keyColor target:self action:clicked keyCode:0xA4 isToggleable:YES],
-                [self createButtonWithImageNamed:@"sf:command" backgroundColor:keyColor target:self action:clicked keyCode:0x5B isToggleable:YES],
-                [self createButtonWithImageNamed:@"sf:delete.right" backgroundColor:keyColor target:self action:clicked keyCode:0x2E isToggleable:NO],
-                flexibleSpace,
-            ]];
+            keys = @[
+                [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO],
+                [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO],
+                [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES],
+                [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES],
+                [self createKeyWithSymbol:@"option" imageNamed:nil label:@"Option" action:clicked keyCode:0xA4 isToggleable:YES],
+                [self createKeyWithSymbol:@"command" imageNamed:nil label:@"Command" action:clicked keyCode:0x5B isToggleable:YES],
+                [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Forward Delete" action:clicked keyCode:0x2E isToggleable:NO],
+            ];
         }
         else {
-            [customToolbarView setItems:@[
-                doneBarButton,
-                [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x5B isToggleable:YES],
-                [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x1B isToggleable:NO],
-                [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x09 isToggleable:NO],
-                [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0xA0 isToggleable:YES],
-                [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0xA2 isToggleable:YES],
-                [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0xA4 isToggleable:YES],
-                [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:keyColor target:self action:clicked keyCode:0x2E isToggleable:NO],
-                flexibleSpace,
-            ]];
+            // Windows's keys, in the order of its keyboard. Only the Windows logo has no symbol.
+            keys = @[
+                [self createKeyWithSymbol:nil imageNamed:@"WindowsIcon.png" label:@"Windows" action:clicked keyCode:0x5B isToggleable:YES],
+                [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO],
+                [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO],
+                [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES],
+                [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES],
+                [self createKeyWithSymbol:@"alt" imageNamed:nil label:@"Alt" action:clicked keyCode:0xA4 isToggleable:YES],
+                [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Delete" action:clicked keyCode:0x2E isToggleable:NO],
+            ];
         }
-        keyInputField.inputAccessoryView = customToolbarView;
+        keyInputField.inputAccessoryView = [StreamKeyboardBar makeBarWithDoneKey:doneKey keys:keys width:self.bounds.size.width];
 #endif
         [keyInputField becomeFirstResponder];
         [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
@@ -838,50 +834,24 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
 }
 
-- (UIBarButtonItem *)createButtonWithImageNamed:(NSString *)imageName backgroundColor:(UIColor *)backgroundColor target:(id)target action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
-    UIImage *image;
-    if ([imageName hasPrefix:@"sf:"]) {
-        // An SF Symbol, drawn white like the bundled key images
-        UIImageSymbolConfiguration* symbol = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightMedium];
-        image = [[UIImage systemImageNamed:[imageName substringFromIndex:3] withConfiguration:symbol]
-                 imageWithTintColor:[UIColor whiteColor] renderingMode:UIImageRenderingModeAlwaysOriginal];
-    }
-    else {
-        image = [UIImage imageNamed:imageName];
-    }
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    [button setImage:image forState:UIControlStateNormal];
-    button.frame = CGRectMake(0, 0, 30, 30);
-    // Toolbars lay out custom views with Auto Layout and ignore their frames, so without these
-    // constraints the keys grow to their images' full size and overlap (iOS 26 and later).
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    [NSLayoutConstraint activateConstraints:@[
-        [button.widthAnchor constraintEqualToConstant:30],
-        [button.heightAnchor constraintEqualToConstant:30],
-    ]];
-    button.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    button.imageView.backgroundColor = backgroundColor;
-    button.imageView.layer.cornerRadius = 10.0;
-    button.imageEdgeInsets = UIEdgeInsetsMake(6, 6, 6, 6);
-    [button addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+#if !TARGET_OS_TV
+- (UIButton *)createKeyWithSymbol:(NSString *)symbolName imageNamed:(NSString *)imageName label:(NSString *)label action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
+    UIButton *button = [StreamKeyboardBar makeKeyWithSymbolName:symbolName imageName:imageName label:label];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     objc_setAssociatedObject(button, "keyCode", @(keyCode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(button, "isToggleable", @(isToggleable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(button, "isOn", @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIBarButtonItem *barButton = [[UIBarButtonItem alloc] initWithCustomView:button];
-    return barButton;
+    return button;
 }
+#endif
 
 - (void)toolbarButtonClicked:(UIButton *)sender {
     BOOL isToggleable = [objc_getAssociatedObject(sender, "isToggleable") boolValue];
     BOOL isOn = [objc_getAssociatedObject(sender, "isOn") boolValue];
     if (isToggleable){
         isOn = !isOn;
-        // Update the button's appearance based on its new state
-        if (isOn) {
-            sender.imageView.backgroundColor = [UIColor lightGrayColor];
-        } else {
-            sender.imageView.backgroundColor = [UIColor blackColor];
-        }
+        // A held key is drawn filled, and VoiceOver reads it as selected
+        sender.selected = isOn;
     }
     // Update the new on/off state of the button
     objc_setAssociatedObject(sender, "isOn", @(isOn), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -910,6 +880,24 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
         }
     }
 }
+
+#if DEBUG && !TARGET_OS_TV
+- (void)previewKeyboardHoldingKeyCode:(short)keyCode {
+    if (!isInputingText) {
+        [self toggleKeyboard];
+    }
+    NSMutableArray<UIView*>* pending = [NSMutableArray arrayWithObject:keyInputField.inputAccessoryView];
+    while (pending.count > 0) {
+        UIView* view = pending.lastObject;
+        [pending removeLastObject];
+        [pending addObjectsFromArray:view.subviews];
+        if ([view isKindOfClass:[UIButton class]] && [objc_getAssociatedObject(view, "keyCode") shortValue] == keyCode) {
+            [self toolbarButtonClicked:(UIButton*)view];
+            return;
+        }
+    }
+}
+#endif
 
 - (BOOL)handleMouseButtonEvent:(int)buttonAction forTouches:(NSSet *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_TV
