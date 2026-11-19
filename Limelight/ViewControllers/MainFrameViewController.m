@@ -77,6 +77,9 @@ static NSString* const kTroubleshootingURL = @"https://github.com/moonlight-stre
 #endif
 #if DEBUG
     BOOL _sampleData;
+#if TARGET_OS_TV
+    BOOL _openedSampleScreen;
+#endif
 #endif
 }
 static NSMutableSet* hostList;
@@ -1515,6 +1518,9 @@ static NSMutableSet* hostList;
             [hostList addObjectsFromArray:[self makeSampleHosts]];
         }
         [self updateHosts];
+#if TARGET_OS_TV
+        [self.view addSubview:hostScrollView];
+#endif
         return;
     }
 #endif
@@ -1875,6 +1881,12 @@ static NSMutableSet* hostList;
     [self handlePendingShortcutAction];
 
 #if TARGET_OS_TV
+#if DEBUG
+    if (_sampleData && !_openedSampleScreen) {
+        _openedSampleScreen = YES;
+        [self openSampleScreenOnTv];
+    }
+#endif
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(handleReturnToForeground)
                                                  name: UIApplicationDidBecomeActiveNotification
@@ -2311,7 +2323,8 @@ static NSMutableSet* hostList;
         host.state = state;
         host.pairState = pairState;
         host.mac = @"02:00:00:00:00:01";
-        host.activeAddress = @"192.0.2.1"; // Documentation address; never contacted
+        // Documentation address, which goes nowhere. Only the Apple TV's sample stream tries it.
+        host.activeAddress = @"192.0.2.1";
         [hosts addObject:host];
         return host;
     };
@@ -2338,6 +2351,45 @@ static NSMutableSet* hostList;
 
     return hosts;
 }
+
+#if TARGET_OS_TV
+// The Apple TV's remote can't be driven from outside the Simulator, so -MLSampleScreen opens a
+// screen directly: apps (a paired computer's apps), add (the Add Computer dialog), menu (an
+// offline computer's menu), or stream (starts the first app, reaching the stream screen).
+- (void)openSampleScreenOnTv {
+    NSString* screen = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleScreen"];
+    TemporaryHost* livingRoom = nil;
+    TemporaryHost* office = nil;
+    for (TemporaryHost* host in hostList) {
+        if ([host.uuid isEqualToString:@"sample-living-room"]) {
+            livingRoom = host;
+        }
+        else if ([host.uuid isEqualToString:@"sample-office"]) {
+            office = host;
+        }
+    }
+    if ([screen isEqualToString:@"apps"] && livingRoom != nil) {
+        [self hostClicked:livingRoom view:nil];
+    }
+    else if ([screen isEqualToString:@"add"]) {
+        [self addHostClicked];
+    }
+    else if ([screen isEqualToString:@"menu"] && office != nil) {
+        [self hostLongClicked:office view:self.view];
+    }
+    else if ([screen isEqualToString:@"stream"] && livingRoom != nil) {
+        livingRoom.currentGame = @"0";
+        [self hostClicked:livingRoom view:nil];
+        // The app list arrives on the main queue, after this
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TemporaryApp* first = self->_sortedAppList.firstObject;
+            if (first != nil) {
+                [self streamApp:first];
+            }
+        });
+    }
+}
+#endif
 
 // Sample computers' app lists. Living Room PC has a Desktop app; Game Room PC doesn't; Attic PC
 // starts with no list, so connecting to its desktop has to load one first.
@@ -2374,11 +2426,11 @@ static NSMutableSet* hostList;
 // stream; otherwise it follows the stored resolution, like the real one.
 - (void)showSampleStreamForApp:(TemporaryApp*)app {
 #if TARGET_OS_TV
-    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Nothing to stream"
-                                                                   message:@"This is a sample app on a sample computer."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+    // The Apple TV has no stand-in: it opens the real stream screen, which shows its starting
+    // state and then fails, since a sample computer's documentation address goes nowhere
+    [_appManager stopRetrieving];
+    [self prepareToStreamApp:app];
+    [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
 #else
     [self prepareToStreamApp:app];
     NSString* kind = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLSampleStream"];
