@@ -124,3 +124,57 @@ Build for the iOS Simulator and look at real screenshots (`xcrun simctl io <devi
 phone and iPad, light and dark, default and largest text size. A debug-only launch argument that
 fills a screen with sample data is fine for this, as long as it is compiled out of release
 builds (`#if DEBUG`).
+
+## Round two
+
+Changes asked for after the first pass was tried on a phone.
+
+### Shared conventions
+
+`Limelight/Modern/AutoStreamSize.swift` holds what the three pieces share. Read it; don't change
+it.
+
+- **Automatic resolution and frame rate.** Stored settings mark Automatic with zero: width and
+  height 0, or frame rate 0. `AutoStreamSize.pixelSize(window:hostPlatform:)` and
+  `AutoStreamSize.frameRate(stored:screen:)` turn those into real values. The Computers piece
+  calls them when it builds the stream configuration; nothing downstream ever sees a zero.
+- **User defaults** (`StreamPreferenceKeys`): `hostKeysPlacement` (`bars`, `bottom`, `side`),
+  `hostKeysHidden` (Bool), `computerTapAction` (`apps` or `desktop`).
+- `AutoStreamSize.showsHostKeys(hostPlatform:)` is the one answer to "does this stream show host
+  keys", and `AutoStreamSize.hostKeyBar` is the thickness of a bar kept for them (50 points).
+
+### Stream
+
+- **Entering and leaving a stream must be solid.** Known bug: browsing is upright on a phone
+  and the stream is in landscape, and the picture stays the size it was given before the turn
+  (it shows as a small picture in the bottom-left corner). The stream view, the video layer,
+  the host keys, and the overlays must be laid out again whenever the view's size or safe area
+  changes, and leaving and re-entering a stream any number of times must start clean.
+- **Fill both key bars.** On a phone on its side, the bar with the Dynamic Island has room
+  above the island as well as below it. Use both, so the two sides look balanced, and add keys
+  to fill the space: with room for two above and two below the island and eight on the other
+  side, that is twelve keys on a large phone. Fewer fit on smaller phones; the least important
+  drop first.
+- **Hiding the keys.** For games, all host keys can be hidden: from the touch-and-hold menu
+  ("Hide Keys"), by tapping the screen with four fingers (which also brings them back), and from
+  Settings. Hidden is `hostKeysHidden`. When hidden, a bar kept for the keys is given back to
+  the picture.
+
+### Computers and Apps
+
+- **Desktop, directly.** Moonlight is also a remote desktop client. Each computer card has a
+  way to connect straight to that computer's desktop (its app named "Desktop") without opening
+  the app grid, and a way to open the app grid. `computerTapAction` chooses which of the two a
+  plain tap does; the other stays one tap away on the card or in its context menu. Leaving a
+  desktop stream started this way returns to Computers.
+- **Settings by swipe.** Swiping in from the leading edge of the Computers screen opens
+  Settings, as the old slide-out drawer did. The gear button stays.
+- **Resolving Automatic.** When building the stream configuration, zeros become real values
+  through `AutoStreamSize`, and the default bitrate follows the resolved size and rate.
+
+### Settings
+
+- Resolution gains **Automatic** ("Matches this display"), first in the list, showing the size
+  it resolves to. Frame rate gains **Automatic**, showing the rate. They are stored as zeros.
+- **Host keys:** a Show Host Keys switch (`hostKeysHidden`), above the placement choice.
+- **Tapping a computer:** "Shows its apps" or "Connects to its desktop" (`computerTapAction`).
