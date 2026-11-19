@@ -34,11 +34,11 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     return YES;
 }
 
-#if !TARGET_OS_TV
 - (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options {
     return connectingSceneSession.configuration;
 }
 
+#if !TARGET_OS_TV
 // Info.plist lists only landscape, which a fixed-resolution stream needs. Allow every orientation
 // here and let the navigation stack narrow it to what its top screen asks for: any orientation
 // while browsing or streaming at Automatic resolution, landscape for a fixed one.
@@ -222,7 +222,6 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 @end
 
-#if !TARGET_OS_TV
 @implementation SceneDelegate
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
@@ -235,17 +234,20 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     // The storyboard named in the scene configuration creates the window for us
     appDelegate.window = self.window;
     
+#if !TARGET_OS_TV
     UIApplicationShortcutItem* shortcut = connectionOptions.shortcutItem;
     if (shortcut != nil) {
         appDelegate.pcUuidToLoad = (NSString*)[shortcut.userInfo objectForKey:@"UUID"];
     }
+#endif
 }
 
+#if !TARGET_OS_TV
 - (void)windowScene:(UIWindowScene *)windowScene performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem completionHandler:(void (^)(BOOL))completionHandler {
     AppDelegate* appDelegate = (AppDelegate*)[UIApplication sharedApplication].delegate;
     appDelegate.pcUuidToLoad = (NSString*)[shortcutItem.userInfo objectForKey:@"UUID"];
     appDelegate.shortcutCompletionHandler = completionHandler;
 }
+#endif
 
 @end
-#endif

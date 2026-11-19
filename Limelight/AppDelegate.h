@@ -24,12 +24,10 @@
 
 @end
 
-#if !TARGET_OS_TV
-// iOS 27 requires apps to adopt the UIScene lifecycle. The window itself still comes
-// from the storyboard, and the rest of the app reaches it through AppDelegate.window.
+// iOS 27 and tvOS 27 require apps to adopt the UIScene lifecycle. The window itself still
+// comes from the storyboard, and the rest of the app reaches it through AppDelegate.window.
 @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
 
 @property (strong, nonatomic) UIWindow *window;
 
 @end
-#endif
