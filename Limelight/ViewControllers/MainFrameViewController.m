@@ -216,6 +216,11 @@ static NSMutableSet* hostList;
                     [self hideLoadingFrame: nil];
                     return;
                 }
+                if ([self isStreaming]) {
+                    // A stream started meanwhile (from the cached list); don't pull it out from under it
+                    [self hideLoadingFrame:nil];
+                    return;
+                }
 
                 UIAlertController* applistAlert = [UIAlertController alertControllerWithTitle:@"Connection interrupted"
                                                                                       message:appListResp.statusMessage
@@ -245,6 +250,16 @@ static NSMutableSet* hostList;
             });
         }
     });
+}
+
+// Whether the stream screen is up. Work that finishes in the background must not pop or cover it.
+- (BOOL)isStreaming {
+#if TARGET_OS_TV
+    return NO;
+#else
+    UIViewController* top = self.navigationController.topViewController;
+    return top != nil && top != self && ![top isKindOfClass:[AppsViewController class]];
+#endif
 }
 
 - (void)endAppsRefreshing {
@@ -337,6 +352,11 @@ static NSMutableSet* hostList;
 }
 
 - (void)showHostSelectionView {
+    if ([self isStreaming]) {
+        // Something that finished in the background wants the Computers screen, but a stream
+        // started meanwhile. Leave it, and what it returns to, alone.
+        return;
+    }
 #if TARGET_OS_TV
     // Remove the menu button intercept to allow the app to exit
     // when at the host selection view.
@@ -424,12 +444,30 @@ static NSMutableSet* hostList;
         [self alreadyPaired];
         return;
     }
+#if DEBUG
+    if (ML_SAMPLE_DATA && host.state == StateOnline && host.pairState == PairStatePaired) {
+        // A sample computer without a list yet gets its made-up one, without the network
+        host.appList = [self sampleAppListForHost:host];
+        [self alreadyPaired];
+        return;
+    }
+#endif
 
     [self showLoadingFrameWithText:[NSString stringWithFormat:@"Connecting to %@…", host.name] completion:^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            // Wait for the PC's status to be known
-            while (host.state == StateUnknown) {
+            // Wait for the PC's status to be known, but not forever: discovery may have stopped
+            // (the app went to the background), and the card would then never go away
+            for (int waited = 0; host.state == StateUnknown && waited < 30; waited++) {
                 sleep(1);
+            }
+            if (host.state == StateUnknown) {
+                Log(LOG_W, @"Gave up waiting for the state of %@", host.name);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self hideLoadingFrame:^{
+                        [self showHostSelectionView];
+                    }];
+                });
+                return;
             }
 
             // Don't bother polling if the server is already offline
@@ -455,6 +493,11 @@ static NSMutableSet* hostList;
                 Log(LOG_W, @"Failed to get server info: %@", serverInfoResp.statusMessage);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (host != self->_selectedHost) {
+                        [self hideLoadingFrame:nil];
+                        return;
+                    }
+                    if ([self isStreaming]) {
+                        // A stream started meanwhile (from the cached list); don't pull it out from under it
                         [self hideLoadingFrame:nil];
                         return;
                     }
