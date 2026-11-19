@@ -14,6 +14,7 @@
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
+#import <AVFoundation/AVFoundation.h>
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
@@ -33,6 +34,18 @@ static const double PEN_HOVER_LEAVE_DELAY = 0.03;
 
 // Upper bound on coalesced pen samples sent per touchesMoved
 static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
+
+// A fourth finger can land just after the third, so the three-finger tap that opens the keyboard
+// waits this long to see whether it is the start of a four-finger tap instead
+static const double THREE_FINGER_TAP_DELAY = 0.15;
+
+// Four fingers that lift within this long count as a tap
+static const double FOUR_FINGER_TAP_TIME = 0.6;
+
+// Marks a video layer kept from a stream that ended (to show its last frame while the next
+// one starts), and the shape of its picture
+static NSString* const RETIRED_VIDEO_LAYER = @"MLRetiredVideoLayer";
+static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 #endif
 
 @implementation StreamView {
@@ -57,7 +70,8 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     
     UIResponder* touchHandler;
     
-    id<UserInteractionDelegate> interactionDelegate;
+    // The stream screen, which owns this view
+    __weak id<UserInteractionDelegate> interactionDelegate;
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
     
@@ -79,6 +93,9 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     BOOL penSecondaryArmed;
     NSInteger swipeGestures;          // For an absolute touch handler made after a mode switch
     BOOL ignoringTouchesUntilLift;    // Touches from before a mode switch are left alone
+    NSUInteger keyboardTapGeneration; // Cancels a pending three-finger tap
+    CFTimeInterval fourFingerTapStart;  // When four fingers came down; 0 when they aren't
+    BOOL fourFingerTapCancelled;      // The system took the touches, so it wasn't a tap
 #endif
 }
 
@@ -350,12 +367,143 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
     if (allNew) {
         ignoringTouchesUntilLift = NO;
+        fourFingerTapStart = 0;
         return NO;
+    }
+    for (UITouch* touch in [event allTouches]) {
+        if (touch.phase == UITouchPhaseCancelled) {
+            fourFingerTapCancelled = YES;
+        }
     }
     if (allLifting) {
         ignoringTouchesUntilLift = NO;
+        if (fourFingerTapStart != 0) {
+            BOOL tapped = !fourFingerTapCancelled && CACurrentMediaTime() - fourFingerTapStart <= FOUR_FINGER_TAP_TIME;
+            fourFingerTapStart = 0;
+            if (tapped && [interactionDelegate respondsToSelector:@selector(fourFingerTapRecognized)]) {
+                [interactionDelegate fourFingerTapRecognized];
+            }
+        }
     }
     return YES;
+}
+
+// Four fingers on the screen start a four-finger tap, which belongs to the stream screen and not
+// to the host: whatever the first three fingers started on the host is cancelled (natively, or by
+// letting go of what the mouse-emulating handler holds), and the fingers are ignored until they
+// all lift. Returns whether that happened.
+- (BOOL)beginFourFingerTapIfNeeded:(UIEvent*)event {
+    NSUInteger fingers = 0;
+    for (UITouch* touch in [event allTouches]) {
+        if (touch.type == UITouchTypeDirect && touch.phase != UITouchPhaseEnded && touch.phase != UITouchPhaseCancelled) {
+            fingers++;
+        }
+    }
+    if (fingers < 4) {
+        return NO;
+    }
+    Log(LOG_D, @"Four-finger tap started");
+    keyboardTapGeneration++;
+    [self cancelPendingInput];
+    fourFingerTapStart = CACurrentMediaTime();
+    fourFingerTapCancelled = NO;
+    return YES;
+}
+
+// Lets go of everything touches have down on the host and ignores the fingers on the screen until
+// they lift, as a touch mode switch does, keeping the current mode
+- (void)cancelPendingInput {
+    [self cancelAllNativeTouches];
+    [touchHandler touchesCancelled:[NSSet set] withEvent:nil];
+    touchHandler = [self makeTouchHandlerForAbsoluteMode:absoluteTouchMode];
+    ignoringTouchesUntilLift = YES;
+}
+
+- (void)cancelInputForReconnect {
+    keyboardTapGeneration++;
+    [self cancelPendingInput];
+    [self closeKeyboard];
+}
+
+- (void)tearDown {
+    [interactionTimer invalidate];
+    interactionTimer = nil;
+    keyboardTapGeneration++;
+    [self closeKeyboard];
+    [self cancelAllNativeTouches];
+    [touchHandler touchesCancelled:[NSSet set] withEvent:nil];
+    // Both hold this view, so letting them go lets the view go
+    touchHandler = nil;
+    onScreenControls = nil;
+}
+
+- (void)closeKeyboard {
+    if (isInputingText) {
+        // Ending editing lets go of any modifier held on the keyboard bar
+        [keyInputField resignFirstResponder];
+        isInputingText = false;
+    }
+}
+
+#pragma mark - The video layer
+
+// The video layer is made by the renderer at the size this view has at that moment, and made
+// again whenever decoding fails, so it is sized here whenever this view lays out. A layer kept
+// from an earlier stream keeps the shape of its own picture.
+- (void)layoutSublayersOfLayer:(CALayer*)layer {
+    [super layoutSublayersOfLayer:layer];
+    if (layer == self.layer) {
+        [self layoutVideoLayers];
+    }
+}
+
+- (CGSize)videoAreaSizeForAspectRatio:(CGFloat)aspect {
+    CGSize size = self.bounds.size;
+    if (aspect <= 0) {
+        return size;
+    }
+    if (size.width > size.height * aspect) {
+        return CGSizeMake(size.height * aspect, size.height);
+    }
+    return CGSizeMake(size.width, size.width / aspect);
+}
+
+- (void)layoutVideoLayers {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* layer in self.layer.sublayers) {
+        if (![layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
+            continue;
+        }
+        CGSize video = [layer.name isEqualToString:RETIRED_VIDEO_LAYER]
+            ? [self videoAreaSizeForAspectRatio:[[layer valueForKey:RETIRED_VIDEO_ASPECT] doubleValue]]
+            : [self getVideoAreaSize];
+        layer.position = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+        layer.bounds = CGRectMake(0, 0, video.width, video.height);
+    }
+    [CATransaction commit];
+}
+
+- (void)retireVideoLayers {
+    for (CALayer* layer in self.layer.sublayers) {
+        if ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]] && ![layer.name isEqualToString:RETIRED_VIDEO_LAYER]) {
+            layer.name = RETIRED_VIDEO_LAYER;
+            [layer setValue:@(streamAspectRatio) forKey:RETIRED_VIDEO_ASPECT];
+        }
+    }
+}
+
+- (void)removeRetiredVideoLayers {
+    for (CALayer* layer in [self.layer.sublayers copy]) {
+        if ([layer.name isEqualToString:RETIRED_VIDEO_LAYER]) {
+            [layer removeFromSuperlayer];
+        }
+    }
+}
+
+- (void)updateStreamAspectRatio {
+    streamAspectRatio = (float)hostConfig.width / (float)hostConfig.height;
+    [self.layer setNeedsLayout];
 }
 
 // Converts a point in the view to a 0..1 position within the video area. The result is
@@ -801,7 +949,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     [self startInteractionTimer];
     
 #if !TARGET_OS_TV
-    if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+    if ([self shouldIgnoreTouchesForModeSwitch:event] || [self beginFourFingerTapIfNeeded:event]) {
         return;
     }
     touches = [self processNativeTouches:touches withEvent:event];
@@ -841,7 +989,16 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     }
 #endif
     if (touchCount == 3) {
+#if TARGET_OS_TV
         [self toggleKeyboard];
+#else
+        NSUInteger generation = ++keyboardTapGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(THREE_FINGER_TAP_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (generation == self->keyboardTapGeneration) {
+                [self toggleKeyboard];
+            }
+        });
+#endif
     }
 }
 
@@ -1118,6 +1275,8 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     
 #if !TARGET_OS_TV
     if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+        // An on-screen control held by one of these fingers still lets go
+        [onScreenControls handleTouchUpEvent:touches];
         return;
     }
     touches = [self processNativeTouches:touches withEvent:event];
@@ -1134,6 +1293,7 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
 #if !TARGET_OS_TV
     if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+        [onScreenControls handleTouchUpEvent:touches];
         [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE forTouches:touches withEvent:event];
         return;
     }

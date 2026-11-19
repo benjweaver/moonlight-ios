@@ -16,6 +16,10 @@
 - (void) userInteractionBegan;
 - (void) userInteractionEnded;
 
+@optional
+// Four fingers tapped the screen. The touches were not sent to the host.
+- (void) fourFingerTapRecognized;
+
 @end
 
 #if TARGET_OS_TV
@@ -39,6 +43,19 @@
 // Touchscreen (absolute) or Touchpad (relative), which can change while streaming
 - (BOOL) isAbsoluteTouchMode;
 - (void) setAbsoluteTouchMode:(BOOL)absolute;
+- (void) closeKeyboard;
+// Lets go of input and of what keeps this view alive, as the stream screen closes
+- (void) tearDown;
+// Lets go of everything input has down on the host, closes the keyboard, and ignores the fingers
+// on the screen until they lift, for a reconnect
+- (void) cancelInputForReconnect;
+// Sizes the video layers to this view's bounds; also done whenever the view lays out
+- (void) layoutVideoLayers;
+// Keeps the current video layer showing its last frame, at its own shape, until removed
+- (void) retireVideoLayers;
+- (void) removeRetiredVideoLayers;
+// Reads the stream's width and height again after they change
+- (void) updateStreamAspectRatio;
 #endif
 
 #if DEBUG && !TARGET_OS_TV
