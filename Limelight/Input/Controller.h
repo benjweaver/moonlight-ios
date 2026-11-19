@@ -47,7 +47,10 @@ typedef struct {
 @property (nonatomic)                   GCDeviceBatteryState lastBatteryState;
 @property (nonatomic)                   float lastBatteryLevel;
 
-@property (nonatomic)                   BOOL reportedArrival;
+// The connection session (Connection's sessionGeneration) this controller's arrival was reported
+// to, or 0 for none. Arrival is reported once per session, so a controller that was already here
+// is reported again to each new session after a reconnect.
+@property (nonatomic)                   uint32_t arrivalSession;
 @property (nonatomic)                   Controller* _Nullable mergedWithController;
 
 @end

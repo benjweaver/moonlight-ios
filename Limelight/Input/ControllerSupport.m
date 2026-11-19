@@ -8,6 +8,7 @@
 
 #import "ControllerSupport.h"
 #import "Controller.h"
+#import "Connection.h"
 
 #import "OnScreenControls.h"
 
@@ -26,6 +27,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     id _mouseDisconnectObserver;
     id _keyboardConnectObserver;
     id _keyboardDisconnectObserver;
+    id _connectionStopObserver;
     
     NSLock *_controllerStreamLock;
     NSMutableDictionary *_controllers;
@@ -433,6 +435,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) initializeControllerBattery:(Controller*) controller
 {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
+        // Reported once per session: replace the last session's timer, and forget what it sent so
+        // the first fire below tells the new session
+        [controller.batteryTimer invalidate];
+        controller.batteryTimer = nil;
+        controller.lastBatteryLevel = -1;
+        
         if (controller.gamepad.battery) {
             // Poll for updated battery status every 30 seconds
             controller.batteryTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
@@ -476,10 +484,18 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
 }
 
+// Whether a controller's arrival still has to be reported to the current session. Plain C, free of
+// UIKit and GameController. Session 0 means no connection has started yet.
+static BOOL ArrivalNeedsReport(uint32_t reportedSession, uint32_t currentSession)
+{
+    return reportedSession == 0 || reportedSession != currentSession;
+}
+
 -(BOOL) reportControllerArrival:(Controller*) limeController
 {
-    // Only report arrival once
-    if (limeController.reportedArrival) {
+    // Only report arrival once per session
+    uint32_t session = [Connection sessionGeneration];
+    if (!ArrivalNeedsReport(limeController.arrivalSession, session)) {
         return YES;
     }
     
@@ -629,11 +645,16 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         return NO;
     }
     
+    if ([Connection sessionGeneration] != session) {
+        // A new session began while this was being sent; report the arrival to it next time
+        return NO;
+    }
+    
     // Begin polling for battery status
     [self initializeControllerBattery:limeController];
     
-    // Remember that we've reported arrival already
-    limeController.reportedArrival = YES;
+    // Remember that we've reported arrival to this session already
+    limeController.arrivalSession = session;
     return YES;
 }
 
@@ -1177,6 +1198,13 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
     }];
     
+    // A connection that has stopped takes what the host asked of the controllers with it: rumble,
+    // motion reports, and battery polling stop until the next session asks again. Posted on the
+    // main queue before the next connection can start.
+    _connectionStopObserver = [[NSNotificationCenter defaultCenter] addObserverForName:ConnectionDidStopNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        [self connectionStopped];
+    }];
+    
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         _mouseConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             Log(LOG_I, @"Mouse connected!");
@@ -1225,9 +1253,34 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) connectionEstablished
 {
+    // Called for each new session, a reconnect included: report every controller already here
+    // that this session hasn't heard about yet
+    [_controllerStreamLock lock];
     for (Controller* controller in [_controllers allValues]) {
-        // Report the controller arrival to the host if we haven't done so yet
-        [self reportControllerArrival:controller];
+        @synchronized(controller) {
+            [self reportControllerArrival:controller];
+        }
+    }
+    [_controllerStreamLock unlock];
+}
+
+// On the main queue, once a connection has fully stopped
+-(void) connectionStopped
+{
+    NSMutableArray<Controller*>* controllers = [[_controllers allValues] mutableCopy];
+    [controllers addObject:_oscController];
+    for (Controller* controller in controllers) {
+        if (@available(iOS 14.0, tvOS 14.0, *)) {
+            [controller.lowFreqMotor setMotorAmplitude:0];
+            [controller.highFreqMotor setMotorAmplitude:0];
+            [controller.leftTriggerMotor setMotorAmplitude:0];
+            [controller.rightTriggerMotor setMotorAmplitude:0];
+        }
+        [self cleanupControllerMotion:controller];
+        controller.gyroTimer = nil;
+        controller.accelTimer = nil;
+        [self cleanupControllerBattery:controller];
+        controller.batteryTimer = nil;
     }
 }
 
@@ -1239,6 +1292,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     [[NSNotificationCenter defaultCenter] removeObserver:_mouseDisconnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_keyboardConnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_keyboardDisconnectObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_connectionStopObserver];
     
     _controllerConnectObserver = nil;
     _controllerDisconnectObserver = nil;
@@ -1246,6 +1300,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _mouseDisconnectObserver = nil;
     _keyboardConnectObserver = nil;
     _keyboardDisconnectObserver = nil;
+    _connectionStopObserver = nil;
     
     _controllerNumbers = 0;
     
