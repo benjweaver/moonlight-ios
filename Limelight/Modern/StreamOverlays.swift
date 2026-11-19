@@ -239,3 +239,99 @@ final class StreamHintView: UIView {
                              width: textSize.width, height: textSize.height)
     }
 }
+
+/// A small card in the middle of the picture while the stream reconnects at a new size, over the
+/// last frame of the old one. Lighter than the starting card: the stream is only resizing.
+@objc(StreamResizeOverlay)
+final class StreamResizeOverlay: UIView {
+    private let material = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let label = UILabel()
+    private var area = CGRect.zero
+
+    private static let padding = UIEdgeInsets(top: Theme.Space.medium, left: Theme.Space.large,
+                                              bottom: Theme.Space.medium, right: Theme.Space.large)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        overrideUserInterfaceStyle = .dark
+        layer.cornerRadius = Theme.Radius.card
+        layer.cornerCurve = .continuous
+        clipsToBounds = true
+        alpha = 0
+
+        material.frame = bounds
+        material.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(material)
+
+        spinner.color = .label
+        material.contentView.addSubview(spinner)
+
+        label.text = String(localized: "Resizing…")
+        label.font = .preferredFont(forTextStyle: .headline)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .label
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        material.contentView.addSubview(label)
+
+        isAccessibilityElement = true
+        accessibilityTraits = [.staticText, .updatesFrequently]
+        accessibilityLabel = String(localized: "Resizing the picture to fit the screen")
+
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: Self, _) in
+            DispatchQueue.main.async { view.relayout() }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    @objc func show() {
+        spinner.startAnimating()
+        relayout()
+        UIAccessibility.post(notification: .announcement, argument: accessibilityLabel)
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState]) {
+            self.alpha = 1
+        }
+    }
+
+    @objc func hide() {
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState]) {
+            self.alpha = 0
+        } completion: { finished in
+            if finished {
+                self.spinner.stopAnimating()
+            }
+        }
+    }
+
+    /// Sizes the card to its text and centers it in `area`.
+    @objc func place(in area: CGRect) {
+        self.area = area
+        relayout()
+    }
+
+    private func relayout() {
+        let pad = Self.padding
+        let spinnerSize = spinner.intrinsicContentSize
+        let maxText = max(0, area.width - pad.left - pad.right - spinnerSize.width - Theme.Space.small)
+        let text = label.sizeThatFits(CGSize(width: maxText, height: .greatestFiniteMagnitude))
+        let textSize = CGSize(width: min(ceil(text.width), maxText), height: ceil(text.height))
+        let contentHeight = max(textSize.height, spinnerSize.height)
+        let size = CGSize(width: pad.left + spinnerSize.width + Theme.Space.small + textSize.width + pad.right,
+                          height: pad.top + contentHeight + pad.bottom)
+        frame = CGRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2,
+                       width: size.width, height: size.height).integral
+
+        let rightToLeft = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let spinnerX = rightToLeft ? size.width - pad.left - spinnerSize.width : pad.left
+        spinner.frame = CGRect(x: spinnerX, y: pad.top + (contentHeight - spinnerSize.height) / 2,
+                               width: spinnerSize.width, height: spinnerSize.height)
+        let labelX = rightToLeft ? pad.right : pad.left + spinnerSize.width + Theme.Space.small
+        label.frame = CGRect(x: labelX, y: pad.top + (contentHeight - textSize.height) / 2,
+                             width: textSize.width, height: textSize.height)
+    }
+}
