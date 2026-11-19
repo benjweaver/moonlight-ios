@@ -809,6 +809,13 @@ static const NSUInteger PEN_MAX_COALESCED_SAMPLES = 4;
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
     [button setImage:image forState:UIControlStateNormal];
     button.frame = CGRectMake(0, 0, 30, 30);
+    // Toolbars lay out custom views with Auto Layout and ignore their frames, so without these
+    // constraints the keys grow to their images' full size and overlap (iOS 26 and later).
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [button.widthAnchor constraintEqualToConstant:30],
+        [button.heightAnchor constraintEqualToConstant:30],
+    ]];
     button.imageView.contentMode = UIViewContentModeScaleAspectFit;
     button.imageView.backgroundColor = backgroundColor;
     button.imageView.layer.cornerRadius = 10.0;
