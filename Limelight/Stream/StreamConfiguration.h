@@ -13,6 +13,10 @@
 @property NSString* appVersion;
 @property NSString* gfeVersion;
 @property NSString* hostPlatform; // "macos", "windows", or "linux" when the host reports it
+// The stored resolution or frame rate was Automatic. The width, height, and frame rate here are
+// still real values; these say the stream should follow the screen it is shown on.
+@property BOOL automaticResolution;
+@property BOOL automaticFrameRate;
 @property NSString* appID;
 @property NSString* appName;
 @property NSString* rtspSessionUrl;

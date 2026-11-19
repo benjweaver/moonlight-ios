@@ -178,3 +178,19 @@ it.
   it resolves to. Frame rate gains **Automatic**, showing the rate. They are stored as zeros.
 - **Host keys:** a Show Host Keys switch (`hostKeysHidden`), above the placement choice.
 - **Tapping a computer:** "Shows its apps" or "Connects to its desktop" (`computerTapAction`).
+
+### Following the display (added during round two)
+
+With Automatic resolution, the stream follows the screen it is on.
+
+- `AutoStreamSize.pictureInsets(viewSize:safeArea:hostPlatform:)` is the single definition of
+  where the picture goes on the stream screen, in either orientation. The stream screen lays the
+  picture out inside those insets, and `pixelSize(...)` sizes the stream to what is left.
+- `StreamConfiguration.automaticResolution` and `.automaticFrameRate` are set when the stored
+  values were Automatic. The width, height, and frame rate beside them are always real values.
+- When `automaticResolution` is set, the stream screen allows every orientation (not only
+  landscape), and when its picture area changes size (the device is turned, an iPad window is
+  resized, a key bar is added or removed) it waits for the size to settle and then reconnects to
+  the same app at the new size, showing that it is resizing. A stream at a fixed resolution
+  stays in landscape and never reconnects by itself.
+- A stream started from an upright phone with Automatic starts upright.

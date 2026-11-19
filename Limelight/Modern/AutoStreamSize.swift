@@ -53,53 +53,56 @@ final class AutoStreamSize: NSObject {
         return !UserDefaults.standard.bool(forKey: StreamPreferenceKeys.hostKeysHidden)
     }
 
-    /// The size in pixels of the area the picture fills on this window when streaming in
-    /// landscape: the window, less a bar for the host keys when they have one, and on a phone
-    /// less the strips beside the picture that the Dynamic Island and rounded corners cut into.
-    /// Both dimensions are even, as video encoders need.
-    @objc static func pixelSize(window: UIWindow, hostPlatform: String?) -> CGSize {
-        let bounds = window.bounds
-        // Streams run in landscape, but the window may be upright when this is asked.
-        var width = max(bounds.width, bounds.height)
-        var height = min(bounds.width, bounds.height)
-        let insets = window.safeAreaInsets
+    /// How far the picture stays in from each edge of the stream screen: clear of the Dynamic
+    /// Island and rounded corners on a phone, and of a bar kept free for the host keys. The
+    /// stream screen lays the picture out inside these, and Automatic sizes the stream to what
+    /// is left, so the two always agree. It works for either orientation:
+    ///
+    /// - A phone on its side keeps the strips at both ends free (the island is in one of them);
+    ///   with the keys "in the black bars", those strips are where the keys go.
+    /// - A phone held upright keeps the top free for the island. It has no side strips, so keys
+    ///   "in the black bars" get a bar along the bottom instead.
+    /// - "Bar along the bottom" and "Bar down the side" add a bar on that edge on any device.
+    @objc static func pictureInsets(viewSize: CGSize, safeArea: UIEdgeInsets, hostPlatform: String?) -> UIEdgeInsets {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let upright = bounds.height > bounds.width
-
-        // The insets a landscape window has. A phone held upright reports its sensor housing at
-        // the top; on its side that inset is on both sides, and the home indicator's is 21 points.
-        let sideInset: CGFloat
-        let bottomInset: CGFloat
-        if isPhone && upright {
-            sideInset = insets.top
-            bottomInset = insets.bottom > 0 ? 21 : 0
-        } else {
-            sideInset = max(insets.left, insets.right)
-            bottomInset = insets.bottom
-        }
-
+        let upright = viewSize.height > viewSize.width
         let keys = showsHostKeys(hostPlatform: hostPlatform)
         let placement = hostKeysPlacement()
-        if keys && placement == "bottom" {
-            height -= hostKeyBar + bottomInset
-            if isPhone {
-                width -= sideInset * 2
-            }
-        } else if keys && placement == "side" {
-            width -= hostKeyBar + sideInset
-            if isPhone {
-                width -= sideInset
-            }
+        var insets = UIEdgeInsets.zero
+
+        if isPhone && upright {
+            insets.top = safeArea.top
         } else if isPhone {
-            // The strips beside the picture, which also hold the host keys when they are shown.
-            width -= sideInset * 2
+            let side = max(safeArea.left, safeArea.right)
+            insets.left = side
+            insets.right = side
         }
 
-        let scale = window.screen.scale
+        if keys {
+            if placement == "bottom" || (placement == "bars" && isPhone && upright) {
+                insets.bottom = hostKeyBar + safeArea.bottom
+            } else if placement == "side" {
+                insets.right = max(insets.right, safeArea.right) + hostKeyBar
+            }
+        }
+        return insets
+    }
+
+    /// The size in pixels of the picture's area on a stream screen of this size. Both
+    /// dimensions are even, as video encoders need.
+    @objc static func pixelSize(viewSize: CGSize, safeArea: UIEdgeInsets, scale: CGFloat, hostPlatform: String?) -> CGSize {
+        let insets = pictureInsets(viewSize: viewSize, safeArea: safeArea, hostPlatform: hostPlatform)
         func even(_ points: CGFloat) -> CGFloat {
             let pixels = Int((points * scale).rounded(.down))
             return CGFloat(max(2, pixels - pixels % 2))
         }
-        return CGSize(width: even(width), height: even(height))
+        return CGSize(width: even(viewSize.width - insets.left - insets.right),
+                      height: even(viewSize.height - insets.top - insets.bottom))
+    }
+
+    /// The same, for a window as it is now: upright or on its side, whichever way it is held.
+    @objc static func pixelSize(window: UIWindow, hostPlatform: String?) -> CGSize {
+        pixelSize(viewSize: window.bounds.size, safeArea: window.safeAreaInsets,
+                  scale: window.screen.scale, hostPlatform: hostPlatform)
     }
 }
