@@ -7,6 +7,9 @@
 //
 
 #import "AppDelegate.h"
+#if DEBUG
+#import "Moonlight-Swift.h"
+#endif
 
 @implementation AppDelegate
 
@@ -23,6 +26,10 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 #endif
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+#if DEBUG
+    // Debug-only check of the new Settings screen (-MLShowModernSettings YES)
+    [ModernSettings presentAtLaunchIfRequested];
+#endif
     return YES;
 }
 
