@@ -23,6 +23,7 @@
 			<string>1</string>
 			<key>Values</key>
 			<array>
+				<string>4</string>
 				<string>0</string>
 				<string>1</string>
 				<string>3</string>
@@ -30,6 +31,7 @@
 			</array>
 			<key>Titles</key>
 			<array>
+				<string>Automatic</string>
 				<string>720p</string>
 				<string>1080p</string>
 				<string>1440p</string>
@@ -47,11 +49,13 @@
 			<string>60</string>
 			<key>Values</key>
 			<array>
+				<string>0</string>
 				<string>30</string>
 				<string>60</string>
 			</array>
 			<key>Titles</key>
 			<array>
+				<string>Automatic</string>
 				<string>30 FPS</string>
 				<string>60 FPS</string>
 			</array>

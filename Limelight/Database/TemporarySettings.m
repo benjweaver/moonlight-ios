@@ -32,8 +32,8 @@
     
     self.bitrate = [NSNumber numberWithInteger:[[NSUserDefaults standardUserDefaults] integerForKey:@"bitrate"]];
     assert([self.bitrate intValue] != 0);
+    // 0 is Automatic: the display's refresh rate, worked out when a stream starts
     self.framerate = [NSNumber numberWithInteger:[[NSUserDefaults standardUserDefaults] integerForKey:@"framerate"]];
-    assert([self.framerate intValue] != 0);
     self.audioConfig = [NSNumber numberWithInteger:[[NSUserDefaults standardUserDefaults] integerForKey:@"audioConfig"]];
     assert([self.audioConfig intValue] != 0);
     self.preferredCodec = (typeof(self.preferredCodec))[[NSUserDefaults standardUserDefaults] integerForKey:@"preferredCodec"];
@@ -64,6 +64,11 @@
         case 3:
             self.height = [NSNumber numberWithInteger:1440];
             self.width = [NSNumber numberWithInteger:2560];
+            break;
+        case 4:
+            // Automatic, stored as zeros like on iOS: the display's size when a stream starts
+            self.height = [NSNumber numberWithInteger:0];
+            self.width = [NSNumber numberWithInteger:0];
             break;
         default:
             abort();

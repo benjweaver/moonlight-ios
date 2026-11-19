@@ -993,7 +993,7 @@ static NSMutableSet* hostList;
     UIScreen* screen = [UIScreen mainScreen];
     _streamConfig.frameRate = automaticFrameRate ? (int)MAX(30, screen.maximumFramesPerSecond) : storedFrameRate;
     if (automaticSize) {
-        // The Apple TV's settings have no Automatic; if a zero gets here, use the display's size
+        // Automatic on the Apple TV is the size of the display mode it's in now
         _streamConfig.width = (int)MAX(screen.nativeBounds.size.width, screen.nativeBounds.size.height);
         _streamConfig.height = (int)MIN(screen.nativeBounds.size.width, screen.nativeBounds.size.height);
     }
