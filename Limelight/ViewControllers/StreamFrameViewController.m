@@ -31,7 +31,54 @@
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
 
+// Controller support keeps its delegate strongly, and the stream screen keeps controller support,
+// so it gets this in the screen's place
+@interface MLWeakControllerDelegate : NSObject <ControllerSupportDelegate>
+@property (nonatomic, weak) id<ControllerSupportDelegate> target;
+@end
+
+@implementation MLWeakControllerDelegate
+- (void)gamepadPresenceChanged {
+    [self.target gamepadPresenceChanged];
+}
+- (void)mousePresenceChanged {
+    [self.target mousePresenceChanged];
+}
+- (void)streamExitRequested {
+    [self.target streamExitRequested];
+}
+@end
+
 #if DEBUG && !TARGET_OS_TV
+// The preview's stand-in for the renderer's video layer: a bright, busy picture filling it, to
+// check the overlays stay readable over any picture
+@interface MLPreviewVideoLayer : AVSampleBufferDisplayLayer
+@end
+
+@implementation MLPreviewVideoLayer {
+    CAGradientLayer* _picture;
+}
+
+- (instancetype)init {
+    self = [super init];
+    _picture = [CAGradientLayer layer];
+    _picture.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.systemYellowColor.CGColor,
+                        (id)UIColor.systemTealColor.CGColor, (id)UIColor.whiteColor.CGColor];
+    _picture.startPoint = CGPointMake(0, 0);
+    _picture.endPoint = CGPointMake(1, 1);
+    [self addSublayer:_picture];
+    return self;
+}
+
+- (void)layoutSublayers {
+    [super layoutSublayers];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _picture.frame = self.bounds;
+    [CATransaction commit];
+}
+@end
+
 @interface StreamFrameViewController ()
 // Set by the debug-only preview (-MLStreamPreview <state>): shows the screen in that state
 // without connecting to a computer
@@ -57,9 +104,17 @@
     StreamStatusController *_statusCard;  // Starting, and what went wrong; nil once the picture shows
     StreamStatsPanel *_statsPanel;        // Statistics, or a slow-connection warning
     StreamHintView *_hintView;
+    StreamResizeOverlay *_resizeOverlay;  // While reconnecting at a new size
     BOOL _shownHints;
     BOOL _tornDown;
+    BOOL _pictureShown;      // The first frame has arrived
+    BOOL _reconnecting;      // Reconnecting at a new size (Automatic resolution)
+    BOOL _resizePending;     // The size changed again while that couldn't be acted on
+    NSUInteger _resizeGeneration;  // Cancels a pending size check
+    CGRect _pictureArea;     // Where the stream view goes: the screen less pictureInsets
+    BOOL _watchingDeviceOrientation;
 #endif
+    BOOL _leaving;           // On the way back to the browsing screens
     StreamView *_streamView;
     UIScrollView *_scrollView;
     BOOL _userIsInteracting;
@@ -67,11 +122,9 @@
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
-    NSArray<UIButton*> *_leftHostKeys;   // Nearest the thumb first
-    NSArray<UIButton*> *_rightHostKeys;
+    NSArray<UIButton*> *_hostKeys;   // Most important first
     dispatch_queue_t _shortcutQueue;
     UIImpactFeedbackGenerator *_hostKeyFeedback;
-    BOOL _managesStreamFrame;  // The picture was shrunk to leave a bar for the host keys
     UIButton *_touchModeKey;
 #endif
 }
@@ -80,9 +133,46 @@
 {
     [super viewDidAppear:animated];
     
-#if !TARGET_OS_TV
-#endif
+    // Again here: on Retry, the screen this one replaced allows sleep as it goes, which can come
+    // after this screen loaded
+    if (!_leaving) {
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+    }
 }
+
+#if !TARGET_OS_TV
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (_leaving && _watchingDeviceOrientation) {
+        [self handBackOrientation];
+        [UIDevice.currentDevice endGeneratingDeviceOrientationNotifications];
+        _watchingDeviceOrientation = NO;
+    }
+}
+
+// The stream turned the screen on its side; once it's gone, the screen it returns to goes back
+// to the way the device is held. The system only turns the screen when the device turns, so a
+// phone held upright would otherwise stay on its side.
+- (void)handBackOrientation {
+    UIWindowScene* scene = self.view.window.windowScene ?: (UIWindowScene*)UIApplication.sharedApplication.connectedScenes.anyObject;
+    UIDeviceOrientation device = UIDevice.currentDevice.orientation;
+    if (![scene isKindOfClass:[UIWindowScene class]] || !UIDeviceOrientationIsPortrait(device) ||
+        !UIInterfaceOrientationIsLandscape(scene.interfaceOrientation)) {
+        return;
+    }
+    UIInterfaceOrientationMask held = device == UIDeviceOrientationPortraitUpsideDown
+        ? UIInterfaceOrientationMaskPortraitUpsideDown : UIInterfaceOrientationMaskPortrait;
+    // The orientations the system has on record are still the stream's until it asks again
+    [scene.keyWindow.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [scene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:held]
+                                       errorHandler:^(NSError* error) {
+            // The screen it returned to doesn't allow it; it stays as it is
+            Log(LOG_I, @"Leaving the screen as it is after the stream: %@", error.localizedDescription);
+        }];
+    });
+}
+#endif
 
 #if TARGET_OS_TV
 - (void)controllerPauseButtonPressed:(id)sender { }
@@ -104,6 +194,11 @@
     [self.navigationController setNavigationBarHidden:YES animated:YES];
     
     [UIApplication sharedApplication].idleTimerDisabled = YES;
+#if !TARGET_OS_TV
+    // To know how the device is held when the stream ends (handBackOrientation)
+    [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
+    _watchingDeviceOrientation = YES;
+#endif
     
     _settings = [[[DataManager alloc] init] getSettings];
     
@@ -136,10 +231,14 @@
     self.view.multipleTouchEnabled = YES;
 #endif
     
-    _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
+    MLWeakControllerDelegate* controllerDelegate = [[MLWeakControllerDelegate alloc] init];
+    controllerDelegate.target = self;
+    _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:controllerDelegate];
     _inactivityTimer = nil;
     
-    _streamView = [[StreamView alloc] initWithFrame:self.view.frame];
+    // Sized for real on every layout pass (layoutStreamScreen): this view can still have the
+    // size of the screen it was opened from, which may be upright while the stream is on its side
+    _streamView = [[StreamView alloc] initWithFrame:self.view.bounds];
     [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
     
 #if TARGET_OS_TV
@@ -161,7 +260,7 @@
     [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
 
 #else
-    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
+    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped:)];
     _exitSwipeRecognizer.edges = UIRectEdgeLeft;
     _exitSwipeRecognizer.delaysTouchesBegan = NO;
     _exitSwipeRecognizer.delaysTouchesEnded = NO;
@@ -223,11 +322,15 @@
     
     // Only enable scroll and zoom in absolute touch mode
     if (_settings.absoluteTouchMode) {
-        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
+        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
 #if !TARGET_OS_TV
         // Two fingers scroll the host (see AbsoluteTouchHandler), so panning the zoomed view takes three
         [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:3];
 #endif
+        // The stream screen keeps the picture clear of the safe area itself. Left to adjust, the
+        // scroll view would add the insets it had when it was made (upright, before the screen
+        // turned) to its content and push the picture off its area.
+        _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         [_scrollView setShowsHorizontalScrollIndicator:NO];
         [_scrollView setShowsVerticalScrollIndicator:NO];
         [_scrollView setDelegate:self];
@@ -271,30 +374,61 @@
 #define VK_ESCAPE 0x1B
 #define VK_SPACE 0x20
 #define VK_UP 0x26
+#define VK_DOWN 0x28
+#define VK_5 0x35
+#define VK_A 0x41
 #define VK_C 0x43
 #define VK_D 0x44
+#define VK_E 0x45
 #define VK_S 0x53
 #define VK_V 0x56
+#define VK_W 0x57
+#define VK_Y 0x59
 #define VK_Z 0x5A
 #define VK_LWIN 0x5B
 #define VK_F3 0x72
 #define VK_F8 0x77
+#define VK_F11 0x7A
+#define VK_LSHIFT 0xA0
 #define VK_LCONTROL 0xA2
+#define VK_LMENU 0xA4
 
 #define HOST_KEY_SIZE 44.0
 #define HOST_KEY_GAP 6.0   // Eight keys fit one bar of a phone on its side: 8 x 44 + 7 x 6 = 394 of 403 points
-#define HOST_KEY_ISLAND_REACH 70.0  // Half the Dynamic Island's length along the edge, with a margin
-#define HOST_KEY_BAR (HOST_KEY_SIZE + HOST_KEY_GAP)
+#define HOST_KEY_PITCH (HOST_KEY_SIZE + HOST_KEY_GAP)
+#define HOST_KEY_MARGIN 8.0  // From the screen's edge to a row of keys
+// Half the length of what cuts into a phone's side when it's held on its side, with a margin.
+// Phones with the Dynamic Island (126 points long) have landscape side insets of 59 or more;
+// those with a notch (about 210 long) have 44 to 50.
+#define HOST_KEY_ISLAND_REACH 70.0
+#define HOST_KEY_NOTCH_REACH 112.0
+#define HOST_KEY_ISLAND_INSET 55.0
 
-// Where the host keys go, kept in the user defaults
-#define HOST_KEYS_PLACEMENT_KEY @"hostKeysPlacement"
+// Where the host keys go (AutoStreamSize.hostKeysPlacement)
 #define HOST_KEYS_IN_BARS @"bars"      // In the black bars the picture leaves, if any
 #define HOST_KEYS_BOTTOM @"bottom"     // In a bar kept free along the bottom
 #define HOST_KEYS_SIDE @"side"         // In a bar kept free down the trailing side
 
+// Which group a key belongs to: system keys go under the left thumb, editing keys the right
+#define HOST_KEY_LEFT 0
+#define HOST_KEY_RIGHT 1
+
 // The Touch Mode key shows the mode it's in
 #define TOUCHSCREEN_SYMBOL @"hand.point.up.left"
 #define TOUCHPAD_SYMBOL @"rectangle.and.hand.point.up.left"
+
+// How long the picture's area has to keep its size before a stream at Automatic resolution
+// reconnects at the new size
+#define RESIZE_SETTLE_TIME 0.7
+
+static const char HostKeyCodeKey = 0;
+static const char HostKeyModifiersKey = 0;
+static const char HostKeySideKey = 0;
+
+// How many keys fit in a line this long
+static NSInteger HostKeysFitting(CGFloat length) {
+    return length < HOST_KEY_SIZE ? 0 : (NSInteger)floor((length + HOST_KEY_GAP) / HOST_KEY_PITCH);
+}
 
 - (BOOL)hostHasKeys {
     // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys.
@@ -303,68 +437,65 @@
     return [platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"];
 }
 
-- (NSString*)hostKeysPlacement {
-    NSString* saved = [[NSUserDefaults standardUserDefaults] stringForKey:HOST_KEYS_PLACEMENT_KEY];
-    if ([@[HOST_KEYS_IN_BARS, HOST_KEYS_BOTTOM, HOST_KEYS_SIDE] containsObject:saved]) {
-        return saved;
-    }
-    // An iPad's picture usually fills its screen, so it gets a bar; a phone's leaves bars beside it
-    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? HOST_KEYS_BOTTOM : HOST_KEYS_IN_BARS;
+// The host has keys and they aren't hidden
+- (BOOL)hostKeysShown {
+    return [AutoStreamSize showsHostKeysWithHostPlatform:_streamConfig.hostPlatform];
 }
 
-// The edge of the screen kept free of the picture for the keys
-- (UIEdgeInsets)hostKeyBarInsets {
-    if (![self hostHasKeys]) {
-        return UIEdgeInsetsZero;
-    }
-    UIEdgeInsets safe = self.view.safeAreaInsets;
-    NSString* placement = [self hostKeysPlacement];
-    if ([placement isEqualToString:HOST_KEYS_BOTTOM]) {
-        return UIEdgeInsetsMake(0, 0, HOST_KEY_BAR + safe.bottom, 0);
-    }
-    if ([placement isEqualToString:HOST_KEYS_SIDE]) {
-        return UIEdgeInsetsMake(0, 0, 0, HOST_KEY_BAR + safe.right);
-    }
-    return UIEdgeInsetsZero;
+// How far the picture stays in from each edge: clear of the Dynamic Island, and of a bar kept
+// for the keys. The Automatic stream size comes from the same insets, so the two agree.
+- (UIEdgeInsets)pictureInsets {
+    return [AutoStreamSize pictureInsetsWithViewSize:self.view.bounds.size
+                                             safeArea:self.view.safeAreaInsets
+                                         hostPlatform:_streamConfig.hostPlatform];
 }
 
-// Sizes the video layer to the stream view, as the renderer does when it creates it
-- (void)layoutVideoLayer {
+// Where the picture itself is, inside its area, without any zoom
+- (CGRect)pictureRect {
     CGSize video = [_streamView getVideoAreaSize];
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    for (CALayer* layer in _streamView.layer.sublayers) {
-        if ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
-            layer.position = CGPointMake(CGRectGetMidX(_streamView.bounds), CGRectGetMidY(_streamView.bounds));
-            layer.bounds = CGRectMake(0, 0, video.width, video.height);
-        }
-    }
-    [CATransaction commit];
+    return CGRectMake(CGRectGetMidX(_pictureArea) - video.width / 2, CGRectGetMidY(_pictureArea) - video.height / 2,
+                      video.width, video.height);
 }
 
-// Shrinks the picture to leave the keys' bar free, or gives the space back, then places the keys
-- (void)applyHostKeysPlacement {
-    UIEdgeInsets insets = [self hostKeyBarInsets];
-    BOOL reserve = !UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero);
-    if ((reserve || _managesStreamFrame) && (_scrollView == nil || _scrollView.zoomScale == 1.0)) {
-        _managesStreamFrame = reserve;
-        CGRect frame = UIEdgeInsetsInsetRect(self.view.bounds, insets);
+// Lays out everything on the screen for its current size and safe area. It runs on every layout
+// pass: when the screen turns, an iPad window is resized, the safe area changes, or a key bar is
+// kept or given back, before the stream starts and while it runs.
+- (void)layoutStreamScreen {
+    CGRect bounds = self.view.bounds;
+    CGRect area = UIEdgeInsetsInsetRect(bounds, [self pictureInsets]);
+    if (area.size.width < 1 || area.size.height < 1) {
+        area = bounds;
+    }
+    if (!CGRectEqualToRect(area, _pictureArea)) {
+        BOOL resized = !CGRectIsEmpty(_pictureArea) && !CGSizeEqualToSize(area.size, _pictureArea.size);
+        _pictureArea = area;
         if (_scrollView != nil) {
-            _scrollView.frame = frame;
-            _streamView.frame = CGRectMake(0, 0, frame.size.width, frame.size.height);
+            // A zoom can't carry over to a different size
+            if (_scrollView.zoomScale != 1.0) {
+                [_scrollView setZoomScale:1.0 animated:NO];
+            }
+            _scrollView.frame = area;
+            _streamView.frame = CGRectMake(0, 0, area.size.width, area.size.height);
+            _scrollView.contentSize = area.size;
+            _scrollView.contentOffset = CGPointZero;
         }
         else {
-            _streamView.frame = frame;
+            _streamView.frame = area;
         }
-        [self layoutVideoLayer];
+        if (resized) {
+            [self pictureAreaResized];
+        }
     }
+    // The stream view also does this when its bounds change; this covers a layer added since
+    [_streamView layoutVideoLayers];
     [self layoutHostKeys];
+    [self layoutOverlays];
 }
 
 - (UIMenu*)hostKeysPlacementMenu {
-    NSString* current = [self hostKeysPlacement];
+    NSString* current = [AutoStreamSize hostKeysPlacement];
     __weak StreamFrameViewController* weakSelf = self;
-    
+
     // The touch modes come first, so switching is in reach even when the Touch Mode key isn't
     BOOL absolute = [_streamView isAbsoluteTouchMode];
     UIAction* touchscreen = [UIAction actionWithTitle:@"Touchscreen" image:[UIImage systemImageNamed:TOUCHSCREEN_SYMBOL]
@@ -379,7 +510,7 @@
     touchpad.state = absolute ? UIMenuElementStateOff : UIMenuElementStateOn;
     UIMenu* modes = [UIMenu menuWithTitle:@"Touch Mode" image:nil identifier:nil
                                   options:UIMenuOptionsDisplayInline children:@[touchscreen, touchpad]];
-    
+
     NSMutableArray<UIAction*>* choices = [NSMutableArray array];
     NSArray<NSArray<NSString*>*>* options = @[
         @[HOST_KEYS_IN_BARS, @"In the Black Bars", @"rectangle.center.inset.filled"],
@@ -389,7 +520,7 @@
     for (NSArray<NSString*>* option in options) {
         UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
                                              handler:^(UIAction* chosen) {
-            [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:HOST_KEYS_PLACEMENT_KEY];
+            [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:StreamPreferenceKeys.hostKeysPlacement];
             [weakSelf hostKeysPlacementChanged];
         }];
         action.state = [option[0] isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -397,19 +528,54 @@
     }
     UIMenu* placements = [UIMenu menuWithTitle:@"" image:nil identifier:nil
                                        options:UIMenuOptionsDisplayInline children:choices];
-    return [UIMenu menuWithTitle:@"Host Keys" children:@[modes, placements]];
+
+    // For games: every key goes, and a four-finger tap brings them back
+    UIAction* hide = [UIAction actionWithTitle:@"Hide Keys" image:[UIImage systemImageNamed:@"eye.slash"]
+                                    identifier:nil handler:^(UIAction* chosen) {
+        [weakSelf setHostKeysHidden:YES];
+    }];
+    hide.subtitle = @"Tap with four fingers to show them";
+    UIMenu* hiding = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                   options:UIMenuOptionsDisplayInline children:@[hide]];
+    return [UIMenu menuWithTitle:@"Host Keys" children:@[modes, placements, hiding]];
 }
 
 - (void)refreshHostKeyMenus {
     UIMenu* menu = [self hostKeysPlacementMenu];
-    for (UIButton* key in [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys]) {
+    for (UIButton* key in _hostKeys) {
         key.menu = menu;
     }
 }
 
+// The picture takes or gives back the keys' bar, and the keys move
 - (void)hostKeysPlacementChanged {
     [self refreshHostKeyMenus];
-    [self applyHostKeysPlacement];
+    [self.view setNeedsLayout];
+    [UIView animateWithDuration:0.25 animations:^{
+        [self.view layoutIfNeeded];
+    }];
+}
+
+// Hides or shows every host key, and remembers the choice for the next stream. Hidden keys give
+// their bar back to the picture.
+- (void)setHostKeysHidden:(BOOL)hidden {
+    if (![self hostHasKeys]) {
+        return;
+    }
+    Log(LOG_I, @"%@ the host keys", hidden ? @"Hiding" : @"Showing");
+    [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:StreamPreferenceKeys.hostKeysHidden];
+    [self hostKeysPlacementChanged];
+    if (hidden) {
+        [_hintView showWithHints:@[@"Tap with four fingers to show the keys"] symbols:@[@"hand.tap"]];
+    }
+    else {
+        [_hintView hide];
+    }
+}
+
+// From StreamView: four fingers tapped the screen, and none of it reached the host
+- (void)fourFingerTapRecognized {
+    [self setHostKeysHidden:[self hostKeysShown]];
 }
 
 - (void)touchModeKeyPressed {
@@ -488,22 +654,25 @@
     _touchModeKey.largeContentImage = config.image;
 }
 
-- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers {
-    UIButton* button = [self hostKeyWithSymbol:symbol label:label action:@selector(hostShortcutPressed:)];
-    objc_setAssociatedObject(button, "key", @(key), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(button, "modifiers", modifiers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers side:(int)side {
+    UIButton* button = [self hostKeyWithSymbol:symbol label:label action:@selector(hostShortcutPressed:) side:side];
+    objc_setAssociatedObject(button, &HostKeyCodeKey, @(key), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, &HostKeyModifiersKey, modifiers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return button;
 }
 
 - (void)hostShortcutPressed:(UIButton*)sender {
-    [self sendHostShortcut:[objc_getAssociatedObject(sender, "key") shortValue]
-                 modifiers:objc_getAssociatedObject(sender, "modifiers")];
+    [self sendHostShortcut:[objc_getAssociatedObject(sender, &HostKeyCodeKey) shortValue]
+                 modifiers:objc_getAssociatedObject(sender, &HostKeyModifiersKey)];
 }
 
-- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action {
+- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action side:(int)side {
     UIButtonConfiguration* config = [UIButtonConfiguration plainButtonConfiguration];
     config.image = [UIImage systemImageNamed:symbol
                            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
+#if DEBUG
+    NSAssert(config.image != nil, @"No SF Symbol named %@", symbol);
+#endif
     // Light gray on the black bar: about 10:1 contrast
     config.baseForegroundColor = [UIColor colorWithWhite:0.75 alpha:1.0];
     UIButton* key = [UIButton buttonWithConfiguration:config primaryAction:nil];
@@ -513,164 +682,257 @@
     key.showsLargeContentViewer = YES;
     key.largeContentTitle = label;
     [key addInteraction:[[UILargeContentViewerInteraction alloc] init]];
-    // Touch and hold any key to choose where the keys go
+    // Touch and hold any key to choose where the keys go, or to hide them
     key.menu = [self hostKeysPlacementMenu];
     key.hidden = YES;
+    objc_setAssociatedObject(key, &HostKeySideKey, @(side), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self.view addSubview:key];
     return key;
 }
 
+- (int)hostKeySide:(UIButton*)key {
+    return [objc_getAssociatedObject(key, &HostKeySideKey) intValue];
+}
+
 // A touchscreen can't bring up the host's hidden Dock or menu bar (macOS has no touch gesture for
 // either yet), and system shortcuts need a keyboard. So the black bars around the picture hold
-// keys for them, in two groups, one under each thumb.
+// keys for them: system keys under the left thumb and editing keys under the right.
+//
+// The keys are listed most important first, alternating between the two groups so that when
+// fewer fit, each side loses its least important ones. A large phone on its side shows the first
+// twelve: four in the bar with the Dynamic Island, two above it and two below, and eight in the
+// other bar. Every shortcut is one the host's system handles with its default settings, and none
+// of them loses work.
 - (void)addHostKeys {
-    if (_leftHostKeys != nil || ![self hostHasKeys]) {
+    if (_hostKeys != nil || ![self hostHasKeys]) {
         return;
     }
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
     _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed)];
-    _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed)];
+    UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed) side:HOST_KEY_LEFT];
+    _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed) side:HOST_KEY_LEFT];
     [self updateTouchModeKey];
     NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
+    NSArray<NSNumber*>* shiftCommand = @[@(VK_LWIN), @(VK_LSHIFT)];
     NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
-    UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[]];
+    UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[] side:HOST_KEY_RIGHT];
     if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
-        // System keys under the left thumb, most used nearest it. Ten keys in all: a phone on its
-        // side fits eight in one bar and two below the Dynamic Island in the other.
-        _leftHostKeys = @[
+        _hostKeys = @[
             // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
             // apps. The focus highlights an icon; Escape puts the Dock away again.
-            [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control],
+            [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command side:HOST_KEY_RIGHT],
+            keyboard,
+            escape,
+            _touchModeKey,
+            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:command side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:command side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command side:HOST_KEY_LEFT],
+            // Command-Tab: a tap goes back to the app used before
+            [self hostKeyWithSymbol:@"rectangle.stack" label:@"App Switcher" key:VK_TAB modifiers:command side:HOST_KEY_LEFT],
             // Control-F8 moves focus to the status menus, which shows the menu bar in a full-screen
             // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
-            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control],
-            keyboard,
-            _touchModeKey,
-            [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control],
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command],
-        ];
-        // Editing keys under the right thumb
-        _rightHostKeys = @[
-            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command],
-            escape,
-            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:command],
-            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:command],
+            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"arrow.uturn.forward" label:@"Redo" key:VK_Z modifiers:shiftCommand side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"selection.pin.in.out" label:@"Select All" key:VK_A modifiers:command side:HOST_KEY_RIGHT],
+            // Control-Down: the front app's windows, as App Exposé
+            [self hostKeyWithSymbol:@"macwindow.on.rectangle" label:@"App Windows" key:VK_DOWN modifiers:control side:HOST_KEY_LEFT],
+            // F11: the host sends function keys with the Function flag, which Show Desktop needs
+            [self hostKeyWithSymbol:@"menubar.dock.rectangle" label:@"Show Desktop" key:VK_F11 modifiers:@[] side:HOST_KEY_LEFT],
+            // Command-W closes a window or tab; an app asks before anything unsaved is lost
+            [self hostKeyWithSymbol:@"xmark.square" label:@"Close Window" key:VK_W modifiers:command side:HOST_KEY_RIGHT],
+            // Shift-Command-5: the screenshot and recording controls
+            [self hostKeyWithSymbol:@"camera.viewfinder" label:@"Screenshot" key:VK_5 modifiers:shiftCommand side:HOST_KEY_RIGHT],
         ];
     }
     else {
-        _leftHostKeys = @[
-            [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[]],
-            [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command],
+        _hostKeys = @[
+            [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[] side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control side:HOST_KEY_RIGHT],
             keyboard,
-            _touchModeKey,
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command],
-            [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command],
-        ];
-        _rightHostKeys = @[
-            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control],
             escape,
-            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:control],
-            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control],
+            _touchModeKey,
+            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:control side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command side:HOST_KEY_LEFT],
+            // Alt-Tab: a tap goes back to the app used before
+            [self hostKeyWithSymbol:@"rectangle.stack" label:@"Switch Apps" key:VK_TAB modifiers:@[@(VK_LMENU)] side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"arrow.uturn.forward" label:@"Redo" key:VK_Y modifiers:control side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"selection.pin.in.out" label:@"Select All" key:VK_A modifiers:control side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"folder" label:@"File Explorer" key:VK_E modifiers:command side:HOST_KEY_LEFT],
+            // Control-W closes a tab or document; an app asks before anything unsaved is lost
+            [self hostKeyWithSymbol:@"xmark.square" label:@"Close" key:VK_W modifiers:control side:HOST_KEY_RIGHT],
+            // Windows-Shift-S: the Snipping Tool's screenshot bar
+            [self hostKeyWithSymbol:@"camera.viewfinder" label:@"Screenshot" key:VK_S modifiers:@[@(VK_LWIN), @(VK_LSHIFT)] side:HOST_KEY_RIGHT],
         ];
     }
-    [self applyHostKeysPlacement];
+    [self.view setNeedsLayout];
 }
 
-// Stacks keys upward from the bottom of a side bar, as many as fit under `top`, and returns the
-// ones that didn't fit
-- (NSArray<UIButton*>*)stackHostKeys:(NSArray<UIButton*>*)keys centeredAtX:(CGFloat)x fromBottom:(CGFloat)bottom downTo:(CGFloat)top {
-    NSMutableArray<UIButton*>* leftOver = [NSMutableArray array];
-    CGFloat y = bottom - HOST_KEY_SIZE;
-    for (UIButton* key in keys) {
-        if (y < top) {
+// Chooses the most important keys that fit, with `leftSlots` on the left and `rightSlots` on the
+// right, each on its own side while that side has room, and hides the rest. Each side's keys come
+// back with its own group first, most important first, then any from the other group.
+- (NSArray<NSArray<UIButton*>*>*)hostKeysForLeft:(NSInteger)leftSlots right:(NSInteger)rightSlots {
+    NSInteger total = MIN((NSInteger)_hostKeys.count, leftSlots + rightSlots);
+    NSMutableArray<UIButton*>* left = [NSMutableArray array];
+    NSMutableArray<UIButton*>* right = [NSMutableArray array];
+    NSMutableArray<UIButton*>* leftGuests = [NSMutableArray array];
+    NSMutableArray<UIButton*>* rightGuests = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)_hostKeys.count; i++) {
+        UIButton* key = _hostKeys[i];
+        if (i >= total) {
             key.hidden = YES;
-            [leftOver addObject:key];
-            continue;
         }
-        key.hidden = NO;
-        key.frame = CGRectMake(x - HOST_KEY_SIZE / 2, y, HOST_KEY_SIZE, HOST_KEY_SIZE);
-        y -= HOST_KEY_SIZE + HOST_KEY_GAP;
+        else if (rightSlots == 0) {
+            [left addObject:key];  // One line: in order of importance
+        }
+        else if (leftSlots == 0) {
+            [right addObject:key];
+        }
+        else if ([self hostKeySide:key] == HOST_KEY_LEFT) {
+            [(left.count + leftGuests.count < (NSUInteger)leftSlots ? left : rightGuests) addObject:key];
+        }
+        else {
+            [(right.count + rightGuests.count < (NSUInteger)rightSlots ? right : leftGuests) addObject:key];
+        }
     }
-    return leftOver;
+    return @[[left arrayByAddingObjectsFromArray:leftGuests], [right arrayByAddingObjectsFromArray:rightGuests]];
 }
 
-// Lays keys out along the bottom bar, away from `fromX` in the direction of `step`
-- (void)rowHostKeys:(NSArray<UIButton*>*)keys fromX:(CGFloat)fromX step:(CGFloat)step centeredAtY:(CGFloat)y limit:(CGFloat)limit {
-    CGFloat x = fromX;
-    for (UIButton* key in keys) {
-        CGFloat left = step > 0 ? x : x - HOST_KEY_SIZE;
-        key.hidden = step > 0 ? left + HOST_KEY_SIZE > limit : left < limit;
-        key.frame = CGRectMake(left, y - HOST_KEY_SIZE / 2, HOST_KEY_SIZE, HOST_KEY_SIZE);
-        x += step * (HOST_KEY_SIZE + HOST_KEY_GAP);
+- (void)placeHostKey:(UIButton*)key atX:(CGFloat)x y:(CGFloat)y {
+    key.hidden = NO;
+    key.frame = CGRectMake(x - HOST_KEY_SIZE / 2, y, HOST_KEY_SIZE, HOST_KEY_SIZE);
+}
+
+// Places keys in a column centered on `x`, the first ones nearest the thumb at the bottom. With an
+// island (islandTop < islandBottom), the keys are shared evenly between a group below it and a
+// group above it; with `split`, between a group at the bottom and one at the top, to match a bar
+// that has an island. A top group keeps its more important keys lower, nearer the thumb.
+- (void)columnHostKeys:(NSArray<UIButton*>*)keys x:(CGFloat)x top:(CGFloat)top bottom:(CGFloat)bottom
+             islandTop:(CGFloat)islandTop islandBottom:(CGFloat)islandBottom split:(BOOL)split {
+    NSInteger count = keys.count;
+    NSInteger below = count;
+    NSInteger above = 0;
+    if (islandTop < islandBottom) {
+        NSInteger perGroup = MIN(HostKeysFitting(bottom - islandBottom), HostKeysFitting(islandTop - top));
+        below = MIN(perGroup, (count + 1) / 2);
+        above = MIN(perGroup, count - below);
+    }
+    else if (split) {
+        below = (count + 1) / 2;
+        above = count - below;
+    }
+    for (NSInteger i = 0; i < count; i++) {
+        if (i < below) {
+            [self placeHostKey:keys[i] atX:x y:bottom - HOST_KEY_SIZE - i * HOST_KEY_PITCH];
+        }
+        else if (i < below + above) {
+            NSInteger fromTop = above - 1 - (i - below);
+            [self placeHostKey:keys[i] atX:x y:top + fromTop * HOST_KEY_PITCH];
+        }
+        else {
+            keys[i].hidden = YES;
+        }
+    }
+}
+
+// How many keys a column holds, as columnHostKeys lays them out
+- (NSInteger)columnCapacityFromTop:(CGFloat)top bottom:(CGFloat)bottom islandTop:(CGFloat)islandTop islandBottom:(CGFloat)islandBottom {
+    if (islandTop < islandBottom) {
+        return 2 * MIN(HostKeysFitting(bottom - islandBottom), HostKeysFitting(islandTop - top));
+    }
+    return HostKeysFitting(bottom - top);
+}
+
+// Lays keys out in a row centered on `y`: system keys from the left edge, editing keys from the
+// right, the most important nearest the edges
+- (void)rowHostKeysCenteredAtY:(CGFloat)y {
+    CGRect bounds = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat left = CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_MARGIN);
+    CGFloat right = CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_MARGIN);
+    NSInteger slots = HostKeysFitting(right - left);
+    NSArray<NSArray<UIButton*>*>* sides = [self hostKeysForLeft:(slots + 1) / 2 right:slots / 2];
+    CGFloat top = y - HOST_KEY_SIZE / 2;
+    for (NSUInteger i = 0; i < sides[0].count; i++) {
+        [self placeHostKey:sides[0][i] atX:left + HOST_KEY_SIZE / 2 + i * HOST_KEY_PITCH y:top];
+    }
+    for (NSUInteger i = 0; i < sides[1].count; i++) {
+        [self placeHostKey:sides[1][i] atX:right - HOST_KEY_SIZE / 2 - i * HOST_KEY_PITCH y:top];
     }
 }
 
 // Puts the keys in their bar: one kept free along the bottom or down the side, or else the black
-// bars the picture leaves. With no free space they are hidden.
+// bars the picture leaves (on a phone on its side, the strips at both ends; held upright, a bar
+// along the bottom). With no free space, or when hidden, there are none.
 - (void)layoutHostKeys {
-    if (_leftHostKeys == nil) {
+    if (_hostKeys == nil) {
+        return;
+    }
+    if (![self hostKeysShown]) {
+        for (UIButton* key in _hostKeys) {
+            key.hidden = YES;
+        }
         return;
     }
     CGRect bounds = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
-    NSArray<UIButton*>* allKeys = [_leftHostKeys arrayByAddingObjectsFromArray:_rightHostKeys];
-    NSString* placement = [self hostKeysPlacement];
+    NSString* placement = [AutoStreamSize hostKeysPlacement];
     CGFloat bottom = CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP);
     CGFloat top = CGRectGetMinY(bounds) + MAX(safe.top, HOST_KEY_GAP);
-    CGFloat middle = CGRectGetMidX(bounds);
-    
-    if (_managesStreamFrame && [placement isEqualToString:HOST_KEYS_SIDE]) {
+
+    if ([placement isEqualToString:HOST_KEYS_SIDE]) {
         // One column down the trailing side, from the bottom up
-        [self stackHostKeys:allKeys centeredAtX:CGRectGetMaxX(bounds) - safe.right - HOST_KEY_BAR / 2
-                 fromBottom:bottom downTo:top];
+        NSArray<UIButton*>* keys = [self hostKeysForLeft:HostKeysFitting(bottom - top) right:0][0];
+        [self columnHostKeys:keys x:CGRectGetMaxX(_pictureArea) + AutoStreamSize.hostKeyBar / 2
+                         top:top bottom:bottom islandTop:0 islandBottom:0 split:NO];
         return;
     }
-    if (_managesStreamFrame && [placement isEqualToString:HOST_KEYS_BOTTOM]) {
-        // One row along the bottom: system keys from the left, editing keys from the right
-        CGFloat y = CGRectGetMaxY(bounds) - safe.bottom - HOST_KEY_BAR / 2;
-        [self rowHostKeys:_leftHostKeys fromX:CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_GAP) step:1
-              centeredAtY:y limit:middle - HOST_KEY_GAP];
-        [self rowHostKeys:_rightHostKeys fromX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) step:-1
-              centeredAtY:y limit:middle + HOST_KEY_GAP];
+    if ([placement isEqualToString:HOST_KEYS_BOTTOM]) {
+        [self rowHostKeysCenteredAtY:CGRectGetMaxY(_pictureArea) + AutoStreamSize.hostKeyBar / 2];
         return;
     }
-    
-    // The black bars the picture leaves beside or below itself
-    CGSize video = [_streamView getVideoAreaSize];
-    CGFloat sideBar = (bounds.size.width - video.width) / 2;
-    CGFloat bottomBar = (bounds.size.height - video.height) / 2;
-    if (sideBar >= HOST_KEY_BAR) {
-        // One group at the bottom of each side bar. On a phone on its side, one bar has the
-        // Dynamic Island or notch at mid-height; keys there stay below it.
-        CGFloat belowIsland = CGRectGetMidY(bounds) + HOST_KEY_ISLAND_REACH;
+
+    CGRect picture = [self pictureRect];
+    CGFloat leftBar = CGRectGetMinX(picture) - CGRectGetMinX(bounds);
+    CGFloat rightBar = CGRectGetMaxX(bounds) - CGRectGetMaxX(picture);
+    CGFloat bottomBar = bottom - CGRectGetMaxY(picture);
+    if (MIN(leftBar, rightBar) >= HOST_KEY_SIZE) {
+        // A phone on its side has the Dynamic Island or notch at mid-height of one bar; keys there
+        // go above and below it. The other bar's keys are grouped the same way, to match.
+        BOOL isPhone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+        CGFloat sideInset = MAX(safe.left, safe.right);
+        BOOL hasCutout = isPhone && sideInset > 40 && bounds.size.width > bounds.size.height;
+        CGFloat reach = sideInset >= HOST_KEY_ISLAND_INSET ? HOST_KEY_ISLAND_REACH : HOST_KEY_NOTCH_REACH;
+        // The interface's landscape-right is the device turned so its top is on the left. When
+        // the orientation isn't known, both bars keep clear.
         UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
-        BOOL hasIsland = MAX(safe.left, safe.right) > 40;
-        // The interface's landscape-right is the device turned so its top is on the left
-        BOOL islandLeft = hasIsland && orientation == UIInterfaceOrientationLandscapeRight;
-        BOOL islandRight = hasIsland && orientation == UIInterfaceOrientationLandscapeLeft;
-        // The short side places what fits first; the rest go above the other side's own keys
-        CGFloat leftX = CGRectGetMinX(bounds) + sideBar / 2;
-        CGFloat rightX = CGRectGetMaxX(bounds) - sideBar / 2;
-        if (islandRight) {
-            NSArray<UIButton*>* extra = [self stackHostKeys:_rightHostKeys centeredAtX:rightX fromBottom:bottom downTo:belowIsland];
-            [self stackHostKeys:[_leftHostKeys arrayByAddingObjectsFromArray:extra] centeredAtX:leftX fromBottom:bottom downTo:top];
-        }
-        else {
-            NSArray<UIButton*>* extra = [self stackHostKeys:_leftHostKeys centeredAtX:leftX fromBottom:bottom
-                                                     downTo:islandLeft ? belowIsland : top];
-            [self stackHostKeys:[_rightHostKeys arrayByAddingObjectsFromArray:extra] centeredAtX:rightX fromBottom:bottom downTo:top];
-        }
+        BOOL islandLeft = hasCutout && orientation != UIInterfaceOrientationLandscapeLeft;
+        BOOL islandRight = hasCutout && orientation != UIInterfaceOrientationLandscapeRight;
+        // A phone on its side reports a top inset where its hidden status bar would be, but nothing
+        // covers that edge (the picture fills it too), so the columns run nearly to it
+        CGFloat columnTop = hasCutout ? CGRectGetMinY(bounds) + HOST_KEY_GAP : top;
+        CGFloat islandTop = CGRectGetMidY(bounds) - reach;
+        CGFloat islandBottom = CGRectGetMidY(bounds) + reach;
+
+        NSInteger leftSlots = [self columnCapacityFromTop:columnTop bottom:bottom
+                                                islandTop:islandLeft ? islandTop : 0 islandBottom:islandLeft ? islandBottom : 0];
+        NSInteger rightSlots = [self columnCapacityFromTop:columnTop bottom:bottom
+                                                 islandTop:islandRight ? islandTop : 0 islandBottom:islandRight ? islandBottom : 0];
+        NSArray<NSArray<UIButton*>*>* sides = [self hostKeysForLeft:leftSlots right:rightSlots];
+        [self columnHostKeys:sides[0] x:CGRectGetMinX(bounds) + leftBar / 2 top:columnTop bottom:bottom
+                   islandTop:islandLeft ? islandTop : 0 islandBottom:islandLeft ? islandBottom : 0 split:islandRight];
+        [self columnHostKeys:sides[1] x:CGRectGetMaxX(bounds) - rightBar / 2 top:columnTop bottom:bottom
+                   islandTop:islandRight ? islandTop : 0 islandBottom:islandRight ? islandBottom : 0 split:islandLeft];
     }
-    else if (bottomBar - safe.bottom >= HOST_KEY_BAR) {
-        CGFloat y = CGRectGetMaxY(bounds) - bottomBar + (bottomBar - safe.bottom) / 2;
-        [self rowHostKeys:_leftHostKeys fromX:CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_GAP) step:1
-              centeredAtY:y limit:middle - HOST_KEY_GAP];
-        [self rowHostKeys:_rightHostKeys fromX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) step:-1
-              centeredAtY:y limit:middle + HOST_KEY_GAP];
+    else if (bottomBar >= HOST_KEY_SIZE) {
+        [self rowHostKeysCenteredAtY:CGRectGetMaxY(picture) + bottomBar / 2];
     }
     else {
-        for (UIButton* key in allKeys) {
+        for (UIButton* key in _hostKeys) {
             key.hidden = YES;
         }
     }
@@ -678,12 +940,18 @@
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // Before the stream starts too, so the video layer is created at its final size
-    [self applyHostKeysPlacement];
-#if DEBUG
-    [self layoutPreviewPicture];
-#endif
-    [self layoutOverlays];
+    [self layoutStreamScreen];
+}
+
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self.view setNeedsLayout];
+}
+
+// With Automatic resolution, the stream follows the screen in any orientation; otherwise it's
+// in landscape, as the app always has been
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return _streamConfig.automaticResolution ? UIInterfaceOrientationMaskAll : UIInterfaceOrientationMaskLandscape;
 }
 
 // The part of the picture inside the safe area, where the overlays go. The host keys are always
@@ -691,11 +959,7 @@
 // clear of them too.
 - (CGRect)overlayArea {
     CGRect safe = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
-    CGSize video = [_streamView getVideoAreaSize];
-    CGRect picture = CGRectMake(CGRectGetMidX(_streamView.bounds) - video.width / 2,
-                                CGRectGetMidY(_streamView.bounds) - video.height / 2,
-                                video.width, video.height);
-    CGRect area = CGRectIntersection(safe, [_streamView convertRect:picture toView:self.view]);
+    CGRect area = CGRectIntersection(safe, [self pictureRect]);
     if (CGRectIsNull(area) || area.size.width < 240 || area.size.height < 120) {
         area = safe;
     }
@@ -707,6 +971,7 @@
     // Statistics sit in the leading corner; a connection warning is centered, as before
     [_statsPanel placeIn:area centered:_statsUpdateTimer == nil];
     [_hintView placeIn:area];
+    [_resizeOverlay placeIn:area];
 }
 
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
@@ -737,6 +1002,131 @@
     [_streamView toggleKeyboard];
 }
 
+#pragma mark - Following the screen (Automatic resolution)
+
+// The picture's area changed size. With Automatic resolution, once it has kept its new size for
+// a moment, the stream reconnects at that size.
+- (void)pictureAreaResized {
+    if (!_streamConfig.automaticResolution) {
+        return;
+    }
+    [self scheduleResizeCheck];
+}
+
+- (void)scheduleResizeCheck {
+    NSUInteger generation = ++_resizeGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(RESIZE_SETTLE_TIME * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation == self->_resizeGeneration) {
+            [self reconnectIfSizeChanged];
+        }
+    });
+}
+
+// The stream's size for the screen as it is now
+- (CGSize)automaticPixelSize {
+    CGFloat scale = self.view.window.screen.scale ?: self.traitCollection.displayScale;
+    return [AutoStreamSize pixelSizeWithViewSize:self.view.bounds.size safeArea:self.view.safeAreaInsets
+                                           scale:scale hostPlatform:_streamConfig.hostPlatform];
+}
+
+- (void)reconnectIfSizeChanged {
+    // Only a stream that's showing its picture: while starting, the first frame checks again,
+    // and a failure is left for the user to retry or close
+    if (!_streamConfig.automaticResolution || _tornDown || _leaving || !_pictureShown || _statusCard != nil) {
+        return;
+    }
+    if (_reconnecting || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        // Picked up when the reconnect finishes, or when the app is active again
+        _resizePending = YES;
+        return;
+    }
+    CGSize size = [self automaticPixelSize];
+    if ((int)size.width == _streamConfig.width && (int)size.height == _streamConfig.height) {
+        return;
+    }
+    [self reconnectAtSize:size];
+}
+
+// The bitrate for a stream of this size: the one the Settings screen suggests for it
+- (int)bitrateForWidth:(int)width height:(int)height frameRate:(int)frameRate {
+    return (int)[SettingsBitrate suggestedKbpsForWidth:width height:height frameRate:frameRate];
+}
+
+// Stops the stream and starts it again as a resume of the same app at a new size, without
+// leaving this screen. The last frame stays up under a small "Resizing" card until the new
+// picture arrives.
+- (void)reconnectAtSize:(CGSize)size {
+    int width = (int)size.width;
+    int height = (int)size.height;
+    UIScreen* screen = self.view.window.screen ?: UIScreen.mainScreen;
+    int frameRate = _streamConfig.automaticFrameRate ? (int)[AutoStreamSize frameRateWithStored:0 screen:screen] : _streamConfig.frameRate;
+    Log(LOG_I, @"Reconnecting at %dx%d %d FPS to follow the screen (was %dx%d %d FPS)",
+        width, height, frameRate, _streamConfig.width, _streamConfig.height, _streamConfig.frameRate);
+    _reconnecting = YES;
+    _resizePending = NO;
+
+    // Nothing held down carries over to the new connection
+    [_streamView cancelInputForReconnect];
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    [_statsPanel hide];
+
+    _streamConfig.bitRate = [self bitrateForWidth:width height:height frameRate:frameRate];
+    _streamConfig.width = width;
+    _streamConfig.height = height;
+    _streamConfig.frameRate = frameRate;
+    [_streamView retireVideoLayers];
+    [_streamView updateStreamAspectRatio];
+    [self showResizeOverlay];
+    [self.view setNeedsLayout];
+
+#if DEBUG
+    if (self.previewState != nil) {
+        // No host: show the new size as a new stream would
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            // As the new renderer makes its layer, at the stream view's size now
+            [self addPreviewVideoLayer];
+            [self videoContentShown];
+            self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(updatePreviewStats)
+                                                                     userInfo:nil repeats:YES];
+            [self updatePreviewStats];
+        });
+        return;
+    }
+#endif
+
+    [_streamMan stopStream];
+    StreamManager* next = [[StreamManager alloc] initWithConfig:self.streamConfig renderView:_streamView connectionCallbacks:self];
+    _streamMan = next;
+    // The old connection stops on a queue of its own; give it a moment to let the host go
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self->_tornDown && self->_streamMan == next) {
+            NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+            [opQueue addOperation:next];
+        }
+    });
+}
+
+- (void)showResizeOverlay {
+    if (_resizeOverlay == nil) {
+        _resizeOverlay = [[StreamResizeOverlay alloc] initWithFrame:CGRectZero];
+        [self.view addSubview:_resizeOverlay];
+    }
+    [self.view bringSubviewToFront:_resizeOverlay];
+    [_resizeOverlay show];
+    [self layoutOverlays];
+}
+
+// The new picture is up, or the reconnect failed
+- (void)finishReconnect {
+    if (!_reconnecting) {
+        return;
+    }
+    _reconnecting = NO;
+    [_resizeOverlay hide];
+    [_streamView removeRetiredVideoLayers];
+}
+
 #endif
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
@@ -759,14 +1149,25 @@
     _tornDown = YES;
 #endif
     {
+        _leaving = YES;
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
-        [_streamMan stopStream];
+        [_statsUpdateTimer invalidate];
+        _statsUpdateTimer = nil;
         if (_inactivityTimer != nil) {
             [_inactivityTimer invalidate];
             _inactivityTimer = nil;
         }
         [[NSNotificationCenter defaultCenter] removeObserver:self];
+#if !TARGET_OS_TV
+        _resizeGeneration++;
+        _reconnecting = NO;
+        [_hintView hide];
+        [_streamView tearDown];
+        [self stopStreamForGood];
+#else
+        [_streamMan stopStream];
+#endif
     }
 }
 
@@ -858,7 +1259,16 @@
 }
 
 - (void) returnToMainFrame {
+    // The edge swipe, backgrounding, the end of the stream, and the card's buttons can all ask,
+    // sometimes more than once; leave once
+    if (_leaving) {
+        return;
+    }
+    _leaving = YES;
 #if !TARGET_OS_TV
+    _resizeGeneration++;
+    // Closing the keyboard lets go of held modifiers while the connection can still send that
+    [_streamView closeKeyboard];
     [_streamView cancelAllNativeTouches];
 #endif
     
@@ -880,10 +1290,44 @@
 }
 
 #if !TARGET_OS_TV
+// Stops the stream as this screen goes away. A stream still being set up (its computer asked for
+// the app) has no connection to stop yet, and makes one once that's done; the connection's first
+// callback stops it then (stopIfTornDown). Otherwise the stream manager, which holds this screen,
+// is let go so neither is kept alive by the other.
+- (void)stopStreamForGood {
+    StreamManager* streamMan = _streamMan;
+    [streamMan cancel];
+    [streamMan stopStream];
+    if (streamMan.isFinished) {
+        // Its connection may still be waiting to be made on the main queue; stop it after that
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [streamMan stopStream];
+        });
+        _streamMan = nil;
+    }
+}
+
+// For callbacks that arrive after this screen went away. Returns whether it had.
+- (BOOL)stopIfTornDown {
+    if (!_tornDown) {
+        return NO;
+    }
+    Log(LOG_I, @"Stopping a stream that started after its screen closed");
+    [_streamMan stopStream];
+    _streamMan = nil;
+    return YES;
+}
+
 // Starts the same app again on a fresh stream screen, in this one's place, so everything is set
 // up exactly as on the first try
 - (void)retryStream {
+    if (_leaving) {
+        return;
+    }
+    _leaving = YES;
+    _resizeGeneration++;
     Log(LOG_I, @"Retrying the stream");
+    [_streamView closeKeyboard];
     [_streamView cancelAllNativeTouches];
     [self updatePreferredDisplayMode:NO];
     [_statsUpdateTimer invalidate];
@@ -958,6 +1402,7 @@
 }
 
 - (void)showFailureWithTitle:(NSString*)title message:(NSString*)message canRetry:(BOOL)canRetry {
+    [self finishReconnect];
     [_hintView hide];
     [self showStatusCard];
     [_statusCard showFailureWithTitle:title message:message canRetry:canRetry];
@@ -1022,6 +1467,12 @@
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
+#if !TARGET_OS_TV
+    if (_resizePending && !_reconnecting) {
+        _resizePending = NO;
+        [self scheduleResizeCheck];
+    }
+#endif
 }
 
 // This fires when the home button is pressed
@@ -1036,11 +1487,17 @@
     [self returnToMainFrame];
 }
 
-- (void)edgeSwiped {
+#if !TARGET_OS_TV
+- (void)edgeSwiped:(UIScreenEdgePanGestureRecognizer*)recognizer {
+    // The recognizer calls back for every movement of the swipe; leave on the first
+    if (recognizer.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
     Log(LOG_I, @"User swiped to end stream");
     
     [self returnToMainFrame];
 }
+#endif
 
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
@@ -1051,8 +1508,14 @@
         self->_stageLabel.hidden = YES;
         self->_tipLabel.hidden = YES;
 #else
-        // The card stays until the first frame of video replaces it
-        [self showStage:@"Waiting for the picture…"];
+        if ([self stopIfTornDown]) {
+            return;
+        }
+        // The card stays until the first frame of video replaces it; a reconnect at a new size
+        // keeps its own smaller card
+        if (!self->_reconnecting) {
+            [self showStage:@"Waiting for the picture…"];
+        }
 #endif
         
         [self->_streamView showOnScreenControls];
@@ -1063,14 +1526,18 @@
         // In either touch mode, for a host that says what system it runs
         if ([self hostHasKeys]) {
             [self addHostKeys];
-            // The keys are added on top; keep the card above them until the picture shows
-            [self showStatusCard];
+            // The keys are added on top; keep the cards above them until the picture shows
+            if (!self->_reconnecting) {
+                [self showStatusCard];
+            }
         }
+        // The host may only now have said what system it runs, which can give the keys a bar
+        [self.view setNeedsLayout];
 #endif
         
         [self->_controllerSupport connectionEstablished];
         
-        if (self->_settings.statsOverlay) {
+        if (self->_settings.statsOverlay && self->_statsUpdateTimer == nil) {
             self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
                                                                        target:self
                                                                      selector:@selector(updateStatsOverlay)
@@ -1087,6 +1554,11 @@
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
     
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        if ([self stopIfTornDown]) {
+            return;
+        }
+#endif
         [self showTerminationError:errorCode portFlags:portFlags portTestResults:portTestResults];
     });
 
@@ -1175,6 +1647,9 @@
         [self->_stageLabel sizeToFit];
         self->_stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self->_stageLabel.center.y);
 #else
+        if ([self stopIfTornDown] || self->_reconnecting) {
+            return;
+        }
         [self showStage:[StreamStatusController describeStage:[NSString stringWithUTF8String:stageName]]];
 #endif
     });
@@ -1190,6 +1665,11 @@
     NSString* stage = [NSString stringWithUTF8String:stageName];
 
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        if ([self stopIfTornDown]) {
+            return;
+        }
+#endif
         [self showStageFailure:stage error:errorCode portTestFlags:portTestFlags portTestResults:portTestResults];
     });
     
@@ -1218,6 +1698,11 @@
     Log(LOG_I, @"Launch failed: %@", message);
     
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        if ([self stopIfTornDown]) {
+            return;
+        }
+#endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
@@ -1295,7 +1780,7 @@
                 dynamicRange = 0; // SDR
             }
             
-            AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:[_settings.framerate floatValue]
+            AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:(float)self.streamConfig.frameRate
                                                                               videoDynamicRange:dynamicRange];
             displayManager.preferredDisplayCriteria = displayCriteria;
         }
@@ -1318,10 +1803,23 @@
 #if TARGET_OS_TV
     [_spinner stopAnimating];
 #else
-    // Called for every key frame; only the first one changes anything
+    // Called for every key frame; only the first one of a stream changes anything
+    if (_reconnecting) {
+        [self finishReconnect];
+        if (_resizePending) {
+            // The screen changed size again while reconnecting
+            _resizePending = NO;
+            [self scheduleResizeCheck];
+        }
+    }
     [self dismissStatusCard];
     if (_statusCard == nil) {
         [self showHints];
+        if (!_pictureShown) {
+            _pictureShown = YES;
+            // The screen may have turned while the stream started
+            [self pictureAreaResized];
+        }
     }
 #endif
     [self.view setBackgroundColor:[UIColor blackColor]];
@@ -1420,14 +1918,35 @@
 //   warning    the slow-connection warning in place of the statistics
 //   keyboard   streaming with the keyboard open and a modifier held
 //   switch     streaming, then a switch of touch mode two seconds in
-// -MLStreamPreviewHost macos or windows picks the host (and with it the host keys and the
-// keyboard bar's keys); the default is macos. -MLStreamPreviewTouch touchpad starts in Touchpad
-// mode rather than Touchscreen. The preview never saves a touch mode.
+// Options:
+//   -MLStreamPreviewHost macos|windows   the host, and with it the host keys (default macos)
+//   -MLStreamPreviewTouch touchpad       start in Touchpad mode rather than Touchscreen
+//   -MLStreamPreviewPush YES             push onto the navigation stack, as a real stream is,
+//                                        rather than presenting over it
+//   -MLStreamPreviewAutomatic YES        Automatic resolution: sized to the screen, in any
+//                                        orientation, and "reconnecting" when the size changes
+//   -MLStreamPreviewTurn YES             turn the screen on its side 3 s in and upright 9 s in
+//   -MLStreamPreviewOrientation left|right|portrait   turn the screen that way 1 s in (left
+//                                        puts the device's top, and its Dynamic Island, on the right)
+//   -MLStreamPreviewCycles <n>           leave 4 s in and come back, n times
+//   -MLStreamPreviewKeysHidden YES|NO    hide or show the host keys first (saved, as the menu does)
+//   -MLStreamPreviewPlacement bars|bottom|side   choose where the keys go first (saved)
+//   -MLStreamPreviewFourFinger YES       act on a four-finger tap 3 s in and again 8 s in
+// The preview never saves a touch mode.
 + (void)load {
     __block id observer = [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification* note) {
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
-        NSString* state = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLStreamPreview"];
+        observer = nil;  // The block held it, and it held the block
+        NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+        NSString* state = [defaults stringForKey:@"MLStreamPreview"];
         if (state.length > 0) {
+            if ([defaults objectForKey:@"MLStreamPreviewKeysHidden"] != nil) {
+                [defaults setBool:[defaults boolForKey:@"MLStreamPreviewKeysHidden"] forKey:StreamPreferenceKeys.hostKeysHidden];
+            }
+            NSString* placement = [defaults stringForKey:@"MLStreamPreviewPlacement"];
+            if (placement != nil) {
+                [defaults setObject:placement forKey:StreamPreferenceKeys.hostKeysPlacement];
+            }
             [self presentPreviewWhenReady:state attempts:40];
         }
     }];
@@ -1458,8 +1977,9 @@
     while (top.presentedViewController != nil) {
         top = top.presentedViewController;
     }
-    NSString* host = [[NSUserDefaults standardUserDefaults] stringForKey:@"MLStreamPreviewHost"] ?: @"macos";
-    
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSString* host = [defaults stringForKey:@"MLStreamPreviewHost"] ?: @"macos";
+
     StreamConfiguration* config = [[StreamConfiguration alloc] init];
     config.appName = @"Desktop";
     config.width = 1920;
@@ -1467,19 +1987,37 @@
     config.frameRate = 60;
     config.bitRate = 20000;
     config.hostPlatform = host;
-    
+    if ([defaults boolForKey:@"MLStreamPreviewAutomatic"]) {
+        // As the Computers screen resolves Automatic, for the window as it is now
+        CGSize size = [AutoStreamSize pixelSizeWithWindow:scene.keyWindow hostPlatform:host];
+        config.width = (int)size.width;
+        config.height = (int)size.height;
+        config.automaticResolution = YES;
+    }
+
     StreamFrameViewController* stream = [[StreamFrameViewController alloc] init];
     stream.streamConfig = config;
     stream.previewState = state;
     stream.modalPresentationStyle = UIModalPresentationFullScreen;
-    Log(LOG_I, @"Previewing the stream screen (%@) over %@", state, top);
+    Log(LOG_I, @"Previewing the stream screen (%@) at %dx%d over %@", state, config.width, config.height, top);
+    if ([defaults boolForKey:@"MLStreamPreviewPush"] && [top isKindOfClass:[UINavigationController class]]) {
+        [(UINavigationController*)top pushViewController:stream animated:YES];
+        return;
+    }
     [top presentViewController:stream animated:NO completion:nil];
 }
 
+- (void)dealloc {
+    Log(LOG_I, @"Stream screen released");
+}
+
+
 - (void)applyPreviewState {
     NSString* state = self.previewState;
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
     // StreamView read the saved mode; the preview's own choice wins
     [_streamView setAbsoluteTouchMode:_settings.absoluteTouchMode];
+    [self schedulePreviewEvents];
     if ([state isEqualToString:@"starting"]) {
         [self showStage:[StreamStatusController describeStage:@"RTSP handshake"]];
         return;
@@ -1496,27 +2034,22 @@
                portTestResults:ML_TEST_RESULT_INCONCLUSIVE];
         return;
     }
-    
-    // Everything else streams: a stand-in picture, with the host keys where they'd be
-    CAGradientLayer* picture = [CAGradientLayer layer];
-    picture.name = @"MLPreviewPicture";
-    // Bright and busy on purpose, to check the overlays stay readable over any picture
-    picture.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.systemYellowColor.CGColor,
-                       (id)UIColor.systemTealColor.CGColor, (id)UIColor.whiteColor.CGColor];
-    picture.startPoint = CGPointMake(0, 0);
-    picture.endPoint = CGPointMake(1, 1);
-    [_streamView.layer addSublayer:picture];
+
+    // Everything else streams: a stand-in for the renderer's video layer, made the way the
+    // renderer makes its own (at the stream view's size at that moment), with the host keys
+    // where they'd be. Only the stream screen's own layout resizes it afterward.
+    [self addPreviewVideoLayer];
     [self updateScrollGestures];
     [self addHostKeys];
     [self videoContentShown];
-    
+
     if ([state isEqualToString:@"switch"]) {
         // Switch modes partway in, as the Touch Mode key does
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self touchModeKeyPressed];
         });
     }
-    
+
     if ([state isEqualToString:@"warning"]) {
         [self connectionStatusUpdate:CONN_STATUS_POOR];
     }
@@ -1532,24 +2065,79 @@
             [self->_streamView previewKeyboardHoldingKeyCode:0x5B];
         });
     }
+    if ([defaults boolForKey:@"MLStreamPreviewFourFinger"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self fourFingerTapRecognized];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self fourFingerTapRecognized];
+        });
+    }
+}
+
+// Turning the screen, and leaving and coming back, as asked
+- (void)schedulePreviewEvents {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    __weak StreamFrameViewController* weakSelf = self;
+    if ([defaults boolForKey:@"MLStreamPreviewTurn"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf requestPreviewOrientations:UIInterfaceOrientationMaskLandscapeRight];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf requestPreviewOrientations:UIInterfaceOrientationMaskPortrait];
+        });
+    }
+    NSDictionary<NSString*, NSNumber*>* orientations = @{@"left": @(UIInterfaceOrientationMaskLandscapeLeft),
+                                                         @"right": @(UIInterfaceOrientationMaskLandscapeRight),
+                                                         @"portrait": @(UIInterfaceOrientationMaskPortrait)};
+    NSNumber* orientation = orientations[[defaults stringForKey:@"MLStreamPreviewOrientation"] ?: @""];
+    if (orientation != nil) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf requestPreviewOrientations:orientation.unsignedIntegerValue];
+        });
+    }
+    static NSInteger cyclesDone;
+    if (cyclesDone < [defaults integerForKey:@"MLStreamPreviewCycles"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            StreamFrameViewController* stream = weakSelf;
+            UIWindowScene* scene = stream.view.window.windowScene;
+            if (stream == nil || scene == nil) {
+                return;
+            }
+            cyclesDone++;
+            Log(LOG_I, @"Preview: leaving the stream (%ld)", (long)cyclesDone);
+            NSString* state = stream.previewState;
+            [stream returnToMainFrame];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                Log(LOG_I, @"Preview: entering again");
+                [StreamFrameViewController presentPreview:state inScene:scene];
+            });
+        });
+    }
+}
+
+- (void)requestPreviewOrientations:(UIInterfaceOrientationMask)orientations {
+    UIWindowScene* scene = self.view.window.windowScene;
+    Log(LOG_I, @"Preview: turning the screen");
+    [scene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:orientations]
+                                   errorHandler:^(NSError* error) {
+        Log(LOG_W, @"Preview: the screen didn't turn: %@", error);
+    }];
+}
+
+- (void)addPreviewVideoLayer {
+    AVSampleBufferDisplayLayer* layer = [[MLPreviewVideoLayer alloc] init];
+    CGSize video = [_streamView getVideoAreaSize];
+    layer.position = CGPointMake(CGRectGetMidX(_streamView.bounds), CGRectGetMidY(_streamView.bounds));
+    layer.bounds = CGRectMake(0, 0, video.width, video.height);
+    [_streamView.layer addSublayer:layer];
 }
 
 - (void)updatePreviewStats {
     static int tick;
     tick++;
-    [self updateOverlayText:[NSString stringWithFormat:@"Video stream: 1920x1080 %.2f FPS (Codec: HEVC)\nFrames dropped by your network connection: 0.%02d%%\nAverage network latency: %d ms (variance: 1 ms)\nHost processing latency min/max/avg: 0.8/2.1/1.2 ms",
-                             59.9 + (tick % 3) * 0.04, tick % 17, 3 + tick % 2]];
-}
-
-- (void)layoutPreviewPicture {
-    CGSize video = [_streamView getVideoAreaSize];
-    for (CALayer* layer in _streamView.layer.sublayers) {
-        if ([layer.name isEqualToString:@"MLPreviewPicture"]) {
-            layer.frame = CGRectMake(CGRectGetMidX(_streamView.bounds) - video.width / 2,
-                                     CGRectGetMidY(_streamView.bounds) - video.height / 2,
-                                     video.width, video.height);
-        }
-    }
+    [self updateOverlayText:[NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: HEVC)\nFrames dropped by your network connection: 0.%02d%%\nAverage network latency: %d ms (variance: 1 ms)\nHost processing latency min/max/avg: 0.8/2.1/1.2 ms",
+                             _streamConfig.width, _streamConfig.height, 59.9 + (tick % 3) * 0.04, tick % 17, 3 + tick % 2]];
 }
 #endif
 
