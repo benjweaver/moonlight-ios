@@ -226,8 +226,8 @@
 #define VK_S 0x53
 #define VK_Z 0x5A
 #define VK_LWIN 0x5B
-#define VK_F2 0x71
 #define VK_F3 0x72
+#define VK_F8 0x77
 #define VK_LCONTROL 0xA2
 
 #define HOST_KEY_SIZE 44.0
@@ -282,8 +282,9 @@
         _leftHostKeys = @[
             // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen apps
             [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control],
-            // Control-F2 moves focus to the menu bar, which also shows it in a full-screen app
-            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F2 modifiers:control],
+            // Control-F8 moves focus to the status menus, which shows the menu bar in a full-screen
+            // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
+            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control],
             keyboard,
         ];
         _rightHostKeys = @[
