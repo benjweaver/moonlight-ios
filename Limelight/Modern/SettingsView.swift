@@ -2,21 +2,22 @@
 //  SettingsView.swift
 //  Moonlight
 //
-//  The Settings form: Video, Touch and Pointer, Controllers, Audio, and Advanced. Every change
-//  is saved as it is made (see SettingsModel).
+//  The Settings form: Computers, Video, Touch and Pointer, Controllers, Audio, and Advanced.
+//  Every change is saved as it is made (see SettingsModel).
 //
 
 import SwiftUI
 
 /// Sections the debug launch argument -MLModernSettingsSection can scroll to.
 enum SettingsSection: String, CaseIterable {
-    case video, touch, controllers, audio, advanced
+    case computers, video, touch, controllers, audio, advanced
 }
 
 struct SettingsView: View {
     @State private var model = SettingsModel()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
 
     /// A section to scroll to when the screen opens (used by debug screenshots).
     var initialSection: SettingsSection?
@@ -25,6 +26,7 @@ struct SettingsView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 Form {
+                    computersSection
                     videoSection
                     touchSection
                     controllersSection
@@ -32,9 +34,20 @@ struct SettingsView: View {
                     advancedSection
                 }
                 .onAppear {
+                    // Read everything again: the stream screen saves some settings itself
+                    model.reload()
                     if let initialSection {
                         proxy.scrollTo(initialSection, anchor: .top)
                     }
+                }
+            }
+            // The model also watches the window's scene; this catches the sheet itself resizing
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+                model.measureAutomaticSize()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    model.reload()
                 }
             }
             .navigationTitle("Settings")
@@ -44,6 +57,26 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+
+    // MARK: Computers
+
+    private var computersSection: some View {
+        Section {
+            Picker("Tapping a computer", selection: $model.computerTapAction) {
+                ForEach(ComputerTapAction.allCases) { action in
+                    Text(action.title).tag(action)
+                }
+            }
+            .settingsPickerValue()
+        } header: {
+            Text("Computers").id(SettingsSection.computers)
+                .foregroundStyle(Color.settingsSecondaryText)
+        } footer: {
+            SettingsFooter(model.computerTapAction == .apps
+                 ? "Connecting to a computer's desktop stays one tap away on its card."
+                 : "Showing a computer's apps stays one tap away on its card.")
         }
     }
 
@@ -59,23 +92,26 @@ struct SettingsView: View {
                     // at accessibility sizes, below it
                     Text("\(Text(model.resolution.title))\n\(Text(model.chosenSize.text).font(.footnote).monospacedDigit())")
                         .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
+                        .foregroundStyle(Color.settingsSecondaryText)
                 }
             }
             .accessibilityValue("\(model.resolution.title), \(model.chosenSize.spokenText)")
 
             Picker("Frame rate", selection: $model.frameRate) {
                 ForEach(model.frameRateChoices, id: \.self) { fps in
-                    Text("\(fps) FPS").tag(fps)
+                    Text(model.frameRateTitle(fps))
+                        .accessibilityLabel(model.frameRateSpokenTitle(fps))
+                        .tag(fps)
                 }
             }
+            .settingsPickerValue()
 
             BitrateSlider(model: model)
         } header: {
             Text("Video").id(SettingsSection.video)
+                .foregroundStyle(Color.settingsSecondaryText)
         } footer: {
-            Text(model.canShow120
-                 ? "Set the game to this resolution for the sharpest picture. Changing the resolution or frame rate resets the bitrate to the suggested one."
-                 : "Set the game to this resolution for the sharpest picture. Changing the resolution or frame rate resets the bitrate to the suggested one. 120 FPS needs a display faster than 60 Hz.")
+            SettingsFooter(videoFooter)
         }
 
         Section {
@@ -84,11 +120,12 @@ struct SettingsView: View {
                     Text(codec.title).tag(codec)
                 }
             }
+            .settingsPickerValue()
 
             Toggle("HDR", isOn: $model.hdr)
                 .disabled(!model.canShowHDR)
         } footer: {
-            Text(codecFooter)
+            SettingsFooter(codecFooter)
         }
 
         Section {
@@ -96,9 +133,26 @@ struct SettingsView: View {
                 Text("Lowest latency").tag(false)
                 Text("Smoothest video").tag(true)
             }
+            .settingsPickerValue()
         } footer: {
-            Text("Smoothest video waits for the display to be ready for each frame, which adds a little delay.")
+            SettingsFooter("Smoothest video waits for the display to be ready for each frame, which adds a little delay.")
         }
+    }
+
+    private var videoFooter: String {
+        var text = "Set the game to this resolution for the sharpest picture. Changing the resolution or frame rate resets the bitrate to the suggested one."
+        if model.resolution == .automatic {
+            text += model.automaticGrowsWithoutKeys
+                ? " Automatic is worked out when a stream starts, and is a little larger for computers that don't offer host keys."
+                : " Automatic is worked out when a stream starts."
+        }
+        if model.frameRate == 0 {
+            text += " Automatic frame rate is this display's fastest."
+        }
+        if !model.canShow120 {
+            text += " 120 FPS needs a display faster than 60 Hz."
+        }
+        return text
     }
 
     private var codecFooter: String {
@@ -119,13 +173,15 @@ struct SettingsView: View {
                 Text("Touchpad").tag(false)
                 Text("Touchscreen").tag(true)
             }
+            .settingsPickerValue()
 
             Toggle("Use Apple Pencil as a pen", isOn: $model.pencilAsPen)
                 .disabled(!model.isPad)
         } header: {
             Text("Touch and pointer").id(SettingsSection.touch)
+                .foregroundStyle(Color.settingsSecondaryText)
         } footer: {
-            Text(model.isPad
+            SettingsFooter(model.isPad
                  ? "Touchpad moves the pointer like a trackpad; Touchscreen clicks where you touch. As a pen, Apple Pencil sends pressure and tilt to computers that support it."
                  : "Touchpad moves the pointer like a trackpad; Touchscreen clicks where you touch. Apple Pencil works only on iPad.")
         }
@@ -136,18 +192,25 @@ struct SettingsView: View {
                     Text(choice.title).tag(choice)
                 }
             }
+            .settingsPickerValue()
         } footer: {
-            Text("In Touchscreen mode, swiping with three fingers switches spaces or desktops and opens Mission Control or Task View.")
+            SettingsFooter("In Touchscreen mode, swiping with three fingers switches spaces or desktops and opens Mission Control or Task View.")
         }
 
         Section {
+            Toggle("Show host keys", isOn: $model.hostKeysShown)
+
             Picker("Host keys placement", selection: $model.hostKeysPlacement) {
                 ForEach(HostKeysPlacement.allCases) { placement in
                     Text(placement.title).tag(placement)
                 }
             }
+            .settingsPickerValue()
+            .disabled(!model.hostKeysShown)
         } footer: {
-            Text("Host keys are shortcuts for the computer, such as Dock and Mission Control, shown beside the picture when Touch mode is Touchscreen.")
+            SettingsFooter(model.hostKeysShown
+                 ? "Host keys are shortcuts for the computer, such as Dock and Mission Control, shown beside the picture when Touch mode is Touchscreen."
+                 : "Host keys are hidden, and the picture gets their space. To bring them back during a stream, tap the screen with four fingers.")
         }
     }
 
@@ -160,11 +223,13 @@ struct SettingsView: View {
                     Text(choice.title).tag(choice)
                 }
             }
+            .settingsPickerValue()
             .disabled(model.touchscreen)
         } header: {
             Text("Controllers").id(SettingsSection.controllers)
+                .foregroundStyle(Color.settingsSecondaryText)
         } footer: {
-            Text(model.touchscreen
+            SettingsFooter(model.touchscreen
                  ? "On-screen controls aren't available when Touch mode is Touchscreen."
                  : "Automatic shows the buttons a connected controller lacks, and hides them when a keyboard or mouse is connected.")
         }
@@ -174,10 +239,11 @@ struct SettingsView: View {
                 Text("Automatic").tag(true)
                 Text("Single").tag(false)
             }
+            .settingsPickerValue()
 
             Toggle("Swap A/B and X/Y buttons", isOn: $model.swapButtons)
         } footer: {
-            Text("Automatic gives each controller its own player; Single sends every controller as player 1. Swapping suits Nintendo-style layouts.")
+            SettingsFooter("Automatic gives each controller its own player; Single sends every controller as player 1. Swapping suits Nintendo-style layouts.")
         }
     }
 
@@ -190,12 +256,14 @@ struct SettingsView: View {
                     Text(choice.title).tag(choice)
                 }
             }
+            .settingsPickerValue()
 
             Toggle("Play audio on the computer", isOn: $model.playAudioOnComputer)
         } header: {
             Text("Audio").id(SettingsSection.audio)
+                .foregroundStyle(Color.settingsSecondaryText)
         } footer: {
-            Text("Surround sound uses as many channels as your speakers or headphones have.")
+            SettingsFooter("Surround sound uses as many channels as your speakers or headphones have.")
         }
     }
 
@@ -206,20 +274,21 @@ struct SettingsView: View {
             Toggle("Optimize game settings", isOn: $model.optimizeGames)
         } header: {
             Text("Advanced").id(SettingsSection.advanced)
+                .foregroundStyle(Color.settingsSecondaryText)
         } footer: {
-            Text("Lets the computer change a game's settings to suit the stream, where it supports that.")
+            SettingsFooter("Lets the computer change a game's settings to suit the stream, where it supports that.")
         }
 
         Section {
             Toggle("Statistics overlay", isOn: $model.statsOverlay)
         } footer: {
-            Text("Shows the stream's frame rate, latency, and dropped frames over the picture.")
+            SettingsFooter("Shows the stream's frame rate, latency, and dropped frames over the picture.")
         }
 
         Section {
             Toggle("Citrix X1 mouse", isOn: $model.x1Mouse)
         } footer: {
-            Text("Connects a Citrix X1 Bluetooth mouse to the stream.")
+            SettingsFooter("Connects a Citrix X1 Bluetooth mouse to the stream.")
         }
     }
 }
@@ -234,6 +303,7 @@ private struct BitrateSlider: View {
             LabeledContent("Bitrate") {
                 Text(Bitrate.text(model.bitrate))
                     .monospacedDigit()
+                    .foregroundStyle(Color.settingsSecondaryText)
             }
             .accessibilityHidden(true)
 
@@ -271,7 +341,7 @@ private struct ResolutionPicker: View {
                     row(choice)
                 }
             } footer: {
-                Text(footer)
+                SettingsFooter(footer)
             }
 
             Section {
@@ -295,6 +365,9 @@ private struct ResolutionPicker: View {
                     showCustomNote = true
                 }
             }
+            // Nothing to use until both fields hold a number
+            .disabled(Int(widthText.trimmingCharacters(in: .whitespaces)) == nil
+                || Int(heightText.trimmingCharacters(in: .whitespaces)) == nil)
         } message: {
             Text("Enter a width and height in pixels, from \(DeviceCapabilities.minimumDimension) to \(DeviceCapabilities.maximumDimension).")
         }
@@ -307,7 +380,12 @@ private struct ResolutionPicker: View {
     }
 
     private var footer: String {
-        var text = "Safe area leaves out the edges that the camera housing and rounded corners cover. Full screen uses the whole display."
+        var text = "With Automatic, the stream matches this screen and follows it: turning the device or resizing the window reconnects the stream at the new size. "
+        text += model.automaticGrowsWithoutKeys
+            ? "The size shown is worked out again when a stream starts, and is a little larger for computers that don't offer host keys. "
+            : "The size shown is worked out again when a stream starts. "
+        text += "With any other choice, the stream stays on its side at that size."
+        text += " Safe area leaves out the edges that the camera housing and rounded corners cover. Full screen uses the whole display."
         if !model.canStream4K {
             text += " 4K needs a device that can decode HEVC in hardware."
         }
@@ -318,7 +396,21 @@ private struct ResolutionPicker: View {
         if choice == .custom && size == .zero {
             return "Enter a size"
         }
+        if choice == .automatic {
+            return "Matches this display, \(size.text)"
+        }
         return available ? size.text : "\(size.text), needs HEVC decoding"
+    }
+
+    private func accessibilityValue(_ choice: ResolutionChoice, size: PixelSize, available: Bool) -> String {
+        if !available {
+            return "\(size.spokenText), needs HEVC decoding"
+        }
+        switch choice {
+        case .custom where size == .zero: return "Not set"
+        case .automatic: return "Matches this display, \(size.spokenText)"
+        default: return size.spokenText
+        }
     }
 
     private func row(_ choice: ResolutionChoice) -> some View {
@@ -339,11 +431,11 @@ private struct ResolutionPicker: View {
                 VStack(alignment: .leading) {
                     // Explicit label colors, because a button would tint plain secondary text
                     Text(choice.title)
-                        .foregroundStyle(Color(uiColor: available ? .label : .secondaryLabel))
+                        .foregroundStyle(available ? Color(uiColor: .label) : Color.settingsSecondaryText)
                     Text(detail(choice, size: size, available: available))
                         .font(.footnote)
                         .monospacedDigit()
-                        .foregroundStyle(Color(uiColor: .secondaryLabel))
+                        .foregroundStyle(Color.settingsSecondaryText)
                 }
                 Spacer()
                 if selected {
@@ -358,10 +450,42 @@ private struct ResolutionPicker: View {
         }
         .disabled(!available)
         .accessibilityLabel(choice.title)
-        .accessibilityValue(available
-            ? (choice == .custom && size == .zero ? "Not set" : size.spokenText)
-            : "\(size.spokenText), needs HEVC decoding")
+        .accessibilityValue(accessibilityValue(choice, size: size, available: available))
         .accessibilityHint(choice == .custom ? "Enter a width and height" : "")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+// MARK: - Text colors
+
+extension Color {
+    /// Secondary text for footers and values. The system's secondary label measures about 3.3:1
+    /// on grouped backgrounds, under the 4.5:1 these screens need; the primary label at 60%
+    /// measures about 5.6:1 in light appearance and 6.9:1 in dark, and still follows Increase
+    /// Contrast because it comes from the label color.
+    static var settingsSecondaryText: Color {
+        Color(uiColor: UIColor.label.withAlphaComponent(0.6))
+    }
+}
+
+extension View {
+    /// Draws a menu picker's current value in the secondary text color (a menu picker draws its
+    /// value in its tint), rather than the system's lower-contrast gray.
+    func settingsPickerValue() -> some View {
+        tint(Color.settingsSecondaryText)
+    }
+}
+
+/// A section footer in the secondary text color that meets the contrast these screens need.
+private struct SettingsFooter: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text)
+            .foregroundStyle(Color.settingsSecondaryText)
     }
 }
