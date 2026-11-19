@@ -1420,11 +1420,17 @@ static NSInteger HostKeysFitting(CGFloat length) {
 #else
 // The Apple TV keeps its alert: it has no browser for the help link, and focus moves to the alert
 - (void)showFailureWithTitle:(NSString*)title message:(NSString*)message canRetry:(BOOL)canRetry {
+    // The starting state's spinner and words stay behind the alert otherwise
+    [_spinner stopAnimating];
+    _stageLabel.hidden = YES;
+    _tipLabel.hidden = YES;
+    
     UIAlertController* alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [Utils addHelpOptionToDialog:alert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+    // A cancel action, so the remote's Menu (Back) button closes the alert and the stream too
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:^(UIAlertAction* action){
         [self returnToMainFrame];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
