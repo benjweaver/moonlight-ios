@@ -1737,6 +1737,10 @@ static NSInteger HostKeysFitting(CGFloat length) {
         return;
     }
     _shownHints = YES;
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.hintsHidden]) {
+        // Turned off in Settings. What a key just did is still said (Rotation Lock, hiding the keys).
+        return;
+    }
     [_hintView showWithHints:@[@"Swipe in from the left edge to end the stream",
                                @"Tap with three fingers to show the keyboard"]
                      symbols:@[@"hand.draw", @"keyboard"]];

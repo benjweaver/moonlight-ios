@@ -338,6 +338,13 @@ final class SettingsModel {
             measureAutomaticSize()
         }
     }
+    /// Stored inverted, as StreamPreferenceKeys.hintsHidden.
+    var hintsShown = true {
+        didSet {
+            guard loaded, hintsShown != oldValue else { return }
+            UserDefaults.standard.set(!hintsShown, forKey: StreamPreferenceKeys.hintsHidden)
+        }
+    }
     var hostKeysPlacement: HostKeysPlacement = .bars {
         didSet {
             guard loaded, hostKeysPlacement != oldValue else { return }
@@ -568,6 +575,7 @@ final class SettingsModel {
         x1Mouse = settings?.btMouseSupport ?? false
 
         hostKeysShown = !UserDefaults.standard.bool(forKey: StreamPreferenceKeys.hostKeysHidden)
+        hintsShown = !UserDefaults.standard.bool(forKey: StreamPreferenceKeys.hintsHidden)
         hostKeysPlacement = .current
         computerTapAction = .current
         measureAutomaticSize()

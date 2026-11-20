@@ -286,6 +286,12 @@ struct SettingsView: View {
         }
 
         Section {
+            Toggle("Show hints", isOn: $model.hintsShown)
+        } footer: {
+            SettingsFooter("As a stream starts, says how to end it and how to show the keyboard: swipe in from the left edge, and tap with three fingers.")
+        }
+
+        Section {
             Toggle("Citrix X1 mouse", isOn: $model.x1Mouse)
         } footer: {
             SettingsFooter("Connects a Citrix X1 Bluetooth mouse to the stream.")
