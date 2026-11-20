@@ -237,7 +237,10 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
             let spacing = Theme.Space.medium
             let sideInset = traits.horizontalSizeClass == .regular ? Theme.Space.xLarge : Theme.Space.large
             let width = environment.container.effectiveContentSize.width - sideInset * 2
-            let target = min(width, UIFontMetrics(forTextStyle: .body).scaledValue(for: Theme.hostCardWidth,
+            // A phone on its side is wide and short: fewer, wider cards, so a card's status and its
+            // Quit button have room and the row isn't mostly empty
+            let cardWidth = traits.verticalSizeClass == .compact ? Theme.hostCardWidth * 1.4 : Theme.hostCardWidth
+            let target = min(width, UIFontMetrics(forTextStyle: .body).scaledValue(for: cardWidth,
                                                                                     compatibleWith: traits))
             let columns = max(1, Int((width + spacing) / (target + spacing)))
             let height = HostCell.height(for: traits, withButton: self?.showsButtons ?? false)
