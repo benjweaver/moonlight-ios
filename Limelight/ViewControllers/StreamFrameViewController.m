@@ -1285,6 +1285,14 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [self.presentingViewController dismissViewControllerAnimated:YES completion:nil];
         return;
     }
+    // Back to the screen the stream was started from: a computer's apps, or Computers for a
+    // desktop connected to from there
+    NSArray<UIViewController*>* stack = self.navigationController.viewControllers;
+    NSUInteger index = [stack indexOfObject:self];
+    if (index != NSNotFound && index > 0) {
+        [self.navigationController popToViewController:stack[index - 1] animated:YES];
+        return;
+    }
 #endif
     [self.navigationController popToRootViewControllerAnimated:YES];
 }

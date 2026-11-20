@@ -17,8 +17,6 @@
 #import "UIComputerView.h"
 #import "UIAppView.h"
 #import "AppAssetManager.h"
-// No longer used by this screen; StreamFrameViewController still reaches revealViewController through it.
-#import "SWRevealViewController.h"
 
 @interface MainFrameViewController : UICollectionViewController <DiscoveryCallback, PairCallback, HostCallback, AppCallback, AppAssetCallback, NSURLConnectionDelegate>
 

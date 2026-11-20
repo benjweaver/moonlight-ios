@@ -72,15 +72,8 @@ final class HostsNavigationController: UINavigationController {
         return super.popViewController(animated: animated)
     }
 
-    /// The stream screen leaves by popping to the root. Go back to the screen the stream was
-    /// started from instead: a computer's apps, or the Computers screen for a desktop connected
-    /// to from there.
     override func popToRootViewController(animated: Bool) -> [UIViewController]? {
         defer { updateOrientation() }
-        if isShowingStream, viewControllers.count >= 2 {
-            let origin = viewControllers[viewControllers.count - 2]
-            return super.popToViewController(origin, animated: animated)
-        }
         return super.popToRootViewController(animated: animated)
     }
 

@@ -51,7 +51,7 @@ class HostsSampleStreamViewController: UIViewController {
         var leave = UIButton.Configuration.filled()
         leave.title = "Leave Sample Stream"
         let leaveButton = UIButton(configuration: leave, primaryAction: UIAction { [weak self] _ in
-            _ = self?.navigationController?.popToRootViewController(animated: true)
+            _ = self?.navigationController?.popViewController(animated: true)
         })
         var again = UIButton.Configuration.gray()
         again.title = "Reconnect in Place"
