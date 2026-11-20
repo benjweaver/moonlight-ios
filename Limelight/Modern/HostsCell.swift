@@ -287,7 +287,7 @@ final class HostCell: UICollectionViewCell {
         accessibilityTraits = .button
         hoverStyle = UIHoverStyle(shape: .rect(cornerRadius: Theme.Radius.card))
 
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: HostCell, _: UITraitCollection) in
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitVerticalSizeClass.self]) { (cell: HostCell, _: UITraitCollection) in
             cell.nameLabel.numberOfLines = Self.nameLines(for: cell.traitCollection)
         }
         nameLabel.numberOfLines = Self.nameLines(for: traitCollection)
@@ -387,7 +387,11 @@ final class HostCell: UICollectionViewCell {
     }
 
     private static func nameLines(for traits: UITraitCollection) -> Int {
-        traits.preferredContentSizeCategory.isAccessibilityCategory ? 3 : 2
+        if traits.preferredContentSizeCategory.isAccessibilityCategory {
+            return 3
+        }
+        // A phone on its side is short, and its cards are wide: one line, so more rows show
+        return traits.verticalSizeClass == .compact ? 1 : 2
     }
 
     /// The card's height at a width, sized for the longest name it shows so a row of cards lines up.
