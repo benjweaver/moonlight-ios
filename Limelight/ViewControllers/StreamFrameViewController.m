@@ -422,6 +422,9 @@
 #define HOST_KEY_ISLAND_REACH 70.0
 #define HOST_KEY_NOTCH_REACH 112.0
 #define HOST_KEY_ISLAND_INSET 55.0
+// A phone on its side keeps this much clear at the bottom for the Home indicator; used to work
+// out that layout while the phone is upright
+#define HOST_KEY_SIDEWAYS_HOME_INSET 21.0
 
 // Where the host keys go (AutoStreamSize.hostKeysPlacement)
 #define HOST_KEYS_IN_BARS @"bars"      // In the black bars the picture leaves, if any
@@ -429,6 +432,10 @@
 #define HOST_KEYS_SIDE @"side"         // In a bar kept free down the trailing side
 
 // Which group a key belongs to: system keys go under the left thumb, editing keys the right
+#define HOST_KEY_GROUP_APP 0
+#define HOST_KEY_GROUP_SYSTEM 1
+#define HOST_KEY_GROUP_EDIT 2
+#define HOST_KEY_GROUP_GAP 22.0  // Between groups of keys in a row or column
 #define HOST_KEY_LEFT 0
 #define HOST_KEY_RIGHT 1
 
@@ -750,6 +757,8 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
     _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
     _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    // HOST_KEY_LEFT is the bar with the island, which holds what controls this app; HOST_KEY_RIGHT
+    // is the other bar, which holds the host's system keys together and its editing keys together.
     UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed) side:HOST_KEY_LEFT];
     _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed) side:HOST_KEY_LEFT];
     [self updateTouchModeKey];
@@ -759,55 +768,63 @@ static NSInteger HostKeysFitting(CGFloat length) {
     UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[] side:HOST_KEY_RIGHT];
     if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
         _hostKeys = @[
+            // System keys: Dock, Menu Bar, Mission Control, App Switcher.
             // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
             // apps. The focus highlights an icon; Escape puts the Dock away again.
-            [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control side:HOST_KEY_LEFT],
-            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command side:HOST_KEY_RIGHT],
-            keyboard,
-            escape,
-            _touchModeKey,
-            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:command side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control side:HOST_KEY_LEFT],
-            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:command side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command side:HOST_KEY_LEFT],
-            // Command-Tab: a tap goes back to the app used before
-            [self hostKeyWithSymbol:@"rectangle.stack" label:@"App Switcher" key:VK_TAB modifiers:command side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control side:HOST_KEY_RIGHT],
             // Control-F8 moves focus to the status menus, which shows the menu bar in a full-screen
             // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
-            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control side:HOST_KEY_RIGHT],
+            keyboard,
+            [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control side:HOST_KEY_RIGHT],
+            // Command-Tab: a tap goes back to the app used before
+            [self hostKeyWithSymbol:@"rectangle.stack" label:@"App Switcher" key:VK_TAB modifiers:command side:HOST_KEY_RIGHT],
+            _touchModeKey,
+            // Editing keys: Escape, Undo, Copy, Paste
+            escape,
+            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:command side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:command side:HOST_KEY_RIGHT],
+            // With the keyboard: search, then type
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command side:HOST_KEY_LEFT],
+            // Where there is room for more (an iPad): more editing keys, then more system keys
             [self hostKeyWithSymbol:@"arrow.uturn.forward" label:@"Redo" key:VK_Z modifiers:shiftCommand side:HOST_KEY_RIGHT],
             [self hostKeyWithSymbol:@"selection.pin.in.out" label:@"Select All" key:VK_A modifiers:command side:HOST_KEY_RIGHT],
-            // Control-Down: the front app's windows, as App Exposé
-            [self hostKeyWithSymbol:@"macwindow.on.rectangle" label:@"App Windows" key:VK_DOWN modifiers:control side:HOST_KEY_LEFT],
-            // F11: the host sends function keys with the Function flag, which Show Desktop needs
-            [self hostKeyWithSymbol:@"menubar.dock.rectangle" label:@"Show Desktop" key:VK_F11 modifiers:@[] side:HOST_KEY_LEFT],
             // Command-W closes a window or tab; an app asks before anything unsaved is lost
             [self hostKeyWithSymbol:@"xmark.square" label:@"Close Window" key:VK_W modifiers:command side:HOST_KEY_RIGHT],
             // Shift-Command-5: the screenshot and recording controls
             [self hostKeyWithSymbol:@"camera.viewfinder" label:@"Screenshot" key:VK_5 modifiers:shiftCommand side:HOST_KEY_RIGHT],
+            // Control-Down: the front app's windows, as App Exposé
+            [self hostKeyWithSymbol:@"macwindow.on.rectangle" label:@"App Windows" key:VK_DOWN modifiers:control side:HOST_KEY_RIGHT],
+            // F11: the host sends function keys with the Function flag, which Show Desktop needs
+            [self hostKeyWithSymbol:@"menubar.dock.rectangle" label:@"Show Desktop" key:VK_F11 modifiers:@[] side:HOST_KEY_RIGHT],
         ];
     }
     else {
         _hostKeys = @[
-            [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[] side:HOST_KEY_LEFT],
-            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control side:HOST_KEY_RIGHT],
+            // System keys: Start, Task View, Switch Apps, Show Desktop
+            [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[] side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command side:HOST_KEY_RIGHT],
             keyboard,
-            escape,
-            _touchModeKey,
-            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:control side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command side:HOST_KEY_LEFT],
-            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command side:HOST_KEY_LEFT],
             // Alt-Tab: a tap goes back to the app used before
-            [self hostKeyWithSymbol:@"rectangle.stack" label:@"Switch Apps" key:VK_TAB modifiers:@[@(VK_LMENU)] side:HOST_KEY_LEFT],
-            [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command side:HOST_KEY_LEFT],
+            [self hostKeyWithSymbol:@"rectangle.stack" label:@"Switch Apps" key:VK_TAB modifiers:@[@(VK_LMENU)] side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command side:HOST_KEY_RIGHT],
+            _touchModeKey,
+            // Editing keys: Escape, Undo, Copy, Paste
+            escape,
+            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:control side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control side:HOST_KEY_RIGHT],
+            // With the keyboard: search, then type
+            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command side:HOST_KEY_LEFT],
+            // Where there is room for more (an iPad)
             [self hostKeyWithSymbol:@"arrow.uturn.forward" label:@"Redo" key:VK_Y modifiers:control side:HOST_KEY_RIGHT],
             [self hostKeyWithSymbol:@"selection.pin.in.out" label:@"Select All" key:VK_A modifiers:control side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"folder" label:@"File Explorer" key:VK_E modifiers:command side:HOST_KEY_LEFT],
             // Control-W closes a tab or document; an app asks before anything unsaved is lost
             [self hostKeyWithSymbol:@"xmark.square" label:@"Close" key:VK_W modifiers:control side:HOST_KEY_RIGHT],
             // Windows-Shift-S: the Snipping Tool's screenshot bar
             [self hostKeyWithSymbol:@"camera.viewfinder" label:@"Screenshot" key:VK_S modifiers:@[@(VK_LWIN), @(VK_LSHIFT)] side:HOST_KEY_RIGHT],
+            [self hostKeyWithSymbol:@"folder" label:@"File Explorer" key:VK_E modifiers:command side:HOST_KEY_RIGHT],
         ];
     }
     // First, so it is always among the keys that fit, and sits in the same corner either way
@@ -894,58 +911,210 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // Lays keys out in a row centered on `y`: system keys from the left edge, editing keys from the
 // right, the most important nearest the edges
+// Which of the three groups a key belongs to: this app's own controls, the host's system keys, or
+// its editing keys. Keys of a group always sit together.
+- (NSInteger)hostKeyGroup:(UIButton*)key {
+    if ([self hostKeySide:key] == HOST_KEY_LEFT) {
+        return HOST_KEY_GROUP_APP;
+    }
+    static NSSet<NSString*>* editing;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        editing = [NSSet setWithArray:@[@"Escape", @"Undo", @"Redo", @"Copy", @"Paste", @"Select All", @"Close Window", @"Close", @"Screenshot"]];
+    });
+    return [editing containsObject:key.largeContentTitle ?: @""] ? HOST_KEY_GROUP_EDIT : HOST_KEY_GROUP_SYSTEM;
+}
+
+// The `count` most important keys, sorted into their groups in the order given, each group's keys
+// in their own order. The rest are hidden.
+- (NSArray<NSArray<UIButton*>*>*)hostKeyGroupsOfFirst:(NSInteger)count {
+    NSMutableArray<NSMutableArray<UIButton*>*>* groups = [NSMutableArray arrayWithObjects:[NSMutableArray array], [NSMutableArray array], [NSMutableArray array], nil];
+    for (NSInteger i = 0; i < (NSInteger)_hostKeys.count; i++) {
+        UIButton* key = _hostKeys[i];
+        if (i < count) {
+            [groups[[self hostKeyGroup:key]] addObject:key];
+        }
+        else {
+            key.hidden = YES;
+        }
+    }
+    return groups;
+}
+
+// One row: this app's controls from the left edge, then at the right the system keys and the
+// editing keys, each group together with a wider gap between groups. The first four of each
+// group read left to right as they do on a phone; an iPad's extra keys go on a group's outer end.
 - (void)rowHostKeysCenteredAtY:(CGFloat)y {
     CGRect bounds = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
     CGFloat left = CGRectGetMinX(bounds) + MAX(safe.left, HOST_KEY_MARGIN);
     CGFloat right = CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_MARGIN);
-    NSInteger slots = HostKeysFitting(right - left);
-    NSArray<NSArray<UIButton*>*>* sides = [self hostKeysForLeft:(slots + 1) / 2 right:slots / 2];
-    CGFloat top = y - HOST_KEY_SIZE / 2;
-    for (NSUInteger i = 0; i < sides[0].count; i++) {
-        [self placeHostKey:sides[0][i] atX:left + HOST_KEY_SIZE / 2 + i * HOST_KEY_PITCH y:top];
+    NSInteger count = _hostKeys.count;
+    NSArray<NSArray<UIButton*>*>* groups = nil;
+    // Drop the least important keys until the row fits, groups and gaps included
+    for (; count > 0; count--) {
+        groups = [self hostKeyGroupsOfFirst:count];
+        NSInteger used = 0;
+        for (NSArray* group in groups) {
+            used += group.count > 0 ? 1 : 0;
+        }
+        CGFloat width = count * HOST_KEY_SIZE + (count - used) * HOST_KEY_GAP + MAX(used - 1, 0) * HOST_KEY_GROUP_GAP;
+        if (width <= right - left) {
+            break;
+        }
     }
-    for (NSUInteger i = 0; i < sides[1].count; i++) {
-        [self placeHostKey:sides[1][i] atX:right - HOST_KEY_SIZE / 2 - i * HOST_KEY_PITCH y:top];
+    if (count == 0) {
+        return;
+    }
+    CGFloat top = y - HOST_KEY_SIZE / 2;
+    CGFloat x = left + HOST_KEY_SIZE / 2;
+    for (UIButton* key in groups[HOST_KEY_GROUP_APP]) {
+        [self placeHostKey:key atX:x y:top];
+        x += HOST_KEY_PITCH;
+    }
+    // From the right edge inward: the editing keys, their extras outermost, then the system keys,
+    // their extras innermost
+    NSArray<UIButton*>* editing = groups[HOST_KEY_GROUP_EDIT];
+    NSArray<UIButton*>* system = groups[HOST_KEY_GROUP_SYSTEM];
+    NSUInteger systemFirst = MIN((NSUInteger)4, system.count);
+    NSArray<UIButton*>* systemRow = [[system subarrayWithRange:NSMakeRange(systemFirst, system.count - systemFirst)]
+                                     arrayByAddingObjectsFromArray:[system subarrayWithRange:NSMakeRange(0, systemFirst)]];
+    x = right - HOST_KEY_SIZE / 2;
+    for (UIButton* key in editing.reverseObjectEnumerator) {
+        [self placeHostKey:key atX:x y:top];
+        x -= HOST_KEY_PITCH;
+    }
+    if (editing.count > 0) {
+        x -= HOST_KEY_GROUP_GAP - HOST_KEY_GAP;
+    }
+    for (UIButton* key in systemRow.reverseObjectEnumerator) {
+        [self placeHostKey:key atX:x y:top];
+        x -= HOST_KEY_PITCH;
     }
 }
 
 // Puts the keys in their bar: one kept free along the bottom or down the side, or else the black
 // bars the picture leaves (on a phone on its side, the strips at both ends; held upright, a bar
 // along the bottom). With no free space, or when hidden, there are none.
+// A phone held upright with keys "in the black bars": the picture leaves a strip above it (with
+// the island) and one below, tall enough for keys
+- (BOOL)hasUprightKeyStrips {
+    CGRect bounds = self.view.bounds;
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone
+        && bounds.size.height > bounds.size.width
+        && [[AutoStreamSize hostKeysPlacement] isEqualToString:HOST_KEYS_IN_BARS]
+        && CGRectGetMinY(_pictureArea) - CGRectGetMinY(bounds) >= AutoStreamSize.minimumKeyStrip
+        && CGRectGetMaxY(bounds) - CGRectGetMaxY(_pictureArea) >= AutoStreamSize.minimumKeyStrip;
+}
+
+// Keys on a phone held upright. Every key keeps its place on the device: this is the layout of
+// the phone on its side with its top to the left, and each key stays where that puts it, so a
+// thumb finds it without looking whichever way the phone is held. Only the symbols turn. The
+// strip above the picture, beside the island, is that layout's left bar; the strip below is its
+// right bar.
+- (void)layoutUprightHostKeys {
+    CGRect bounds = self.view.bounds;
+    CGFloat strip = CGRectGetMinY(_pictureArea) - CGRectGetMinY(bounds);
+    // The phone on its side: as wide as this is tall
+    CGFloat sideWidth = bounds.size.height;
+    CGFloat sideHeight = bounds.size.width;
+    CGFloat reach = strip >= HOST_KEY_ISLAND_INSET ? HOST_KEY_ISLAND_REACH : HOST_KEY_NOTCH_REACH;
+    CGFloat columnTop = HOST_KEY_GAP;
+    CGFloat bottom = sideHeight - HOST_KEY_SIDEWAYS_HOME_INSET;
+    CGFloat islandTop = sideHeight / 2 - reach;
+    CGFloat islandBottom = sideHeight / 2 + reach;
+
+    NSInteger leftSlots = [self columnCapacityFromTop:columnTop bottom:bottom islandTop:islandTop islandBottom:islandBottom];
+    NSInteger rightSlots = [self columnCapacityFromTop:columnTop bottom:bottom islandTop:0 islandBottom:0];
+    NSArray<NSArray<UIButton*>*>* sides = [self hostKeysForLeft:leftSlots right:rightSlots];
+    [self columnHostKeys:sides[0] x:strip / 2 top:columnTop bottom:bottom islandTop:islandTop islandBottom:islandBottom split:NO];
+    [self columnHostKeys:sides[1] x:sideWidth - strip / 2 top:columnTop bottom:bottom islandTop:0 islandBottom:0 split:YES];
+
+    // Turn each place a quarter turn: the side layout's left edge is this screen's top, and its
+    // top edge is this screen's right
+    for (UIButton* key in _hostKeys) {
+        if (!key.hidden) {
+            CGPoint side = key.center;
+            key.center = CGPointMake(CGRectGetMinX(bounds) + sideHeight - side.y, CGRectGetMinY(bounds) + side.x);
+        }
+    }
+}
+
 - (void)layoutHostKeys {
     if (_hostKeys == nil) {
         return;
     }
+    if ([self hostKeysShown]) {
+        [self placeShownHostKeys];
+        return;
+    }
+    for (UIButton* key in _hostKeys) {
+        key.hidden = YES;
+    }
+    if (_keysToggleKey == nil || ![self hostHasKeys]) {
+        return;
+    }
+    // Only the toggle stays. On a phone with the keys in its black bars, it keeps the spot it has
+    // among the keys; anywhere else it goes over the picture's bottom corner.
+    BOOL isPhone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+    if (isPhone && [[AutoStreamSize hostKeysPlacement] isEqualToString:HOST_KEYS_IN_BARS]) {
+        [self placeShownHostKeys];
+        BOOL placed = !_keysToggleKey.hidden;
+        for (UIButton* key in _hostKeys) {
+            key.hidden = key != _keysToggleKey || !placed;
+        }
+        if (placed) {
+            return;
+        }
+    }
+    CGRect bounds = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    [self placeHostKey:_keysToggleKey atX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) - HOST_KEY_SIZE / 2
+                     y:CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP) - HOST_KEY_SIZE];
+}
+
+// Places the keys as they are when shown
+- (void)placeShownHostKeys {
     CGRect bounds = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
     NSString* placement = [AutoStreamSize hostKeysPlacement];
     CGFloat bottom = CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP);
     CGFloat top = CGRectGetMinY(bounds) + MAX(safe.top, HOST_KEY_GAP);
-    if (![self hostKeysShown]) {
-        for (UIButton* key in _hostKeys) {
-            key.hidden = YES;
-        }
-        if (_keysToggleKey != nil && [self hostHasKeys]) {
-            // Only the toggle stays: at the bottom of the left black bar where there is one (the
-            // spot it has among the keys), and otherwise over the picture's bottom corner
-            CGFloat leftBar = CGRectGetMinX([self pictureRect]) - CGRectGetMinX(bounds);
-            CGFloat x = leftBar >= HOST_KEY_SIZE ? CGRectGetMinX(bounds) + leftBar / 2
-                                                 : CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) - HOST_KEY_SIZE / 2;
-            [self placeHostKey:_keysToggleKey atX:x y:bottom - HOST_KEY_SIZE];
-        }
-        return;
-    }
 
     if ([placement isEqualToString:HOST_KEYS_SIDE]) {
         // One column down the trailing side, from the bottom up
-        NSArray<UIButton*>* keys = [self hostKeysForLeft:HostKeysFitting(bottom - top) right:0][0];
-        [self columnHostKeys:keys x:CGRectGetMaxX(_pictureArea) + AutoStreamSize.hostKeyBar / 2
-                         top:top bottom:bottom islandTop:0 islandBottom:0 split:NO];
+        // This app's controls at the bottom, then the system keys, then the editing keys
+        NSInteger count = _hostKeys.count;
+        NSArray<NSArray<UIButton*>*>* groups = nil;
+        for (; count > 0; count--) {
+            groups = [self hostKeyGroupsOfFirst:count];
+            NSInteger used = 0;
+            for (NSArray* group in groups) {
+                used += group.count > 0 ? 1 : 0;
+            }
+            if (count * HOST_KEY_SIZE + (count - used) * HOST_KEY_GAP + MAX(used - 1, 0) * HOST_KEY_GROUP_GAP <= bottom - top) {
+                break;
+            }
+        }
+        CGFloat keyTop = bottom - HOST_KEY_SIZE;
+        for (NSArray<UIButton*>* group in (count > 0 ? groups : @[])) {
+            for (UIButton* key in group) {
+                [self placeHostKey:key atX:CGRectGetMaxX(_pictureArea) + AutoStreamSize.hostKeyBar / 2 y:keyTop];
+                keyTop -= HOST_KEY_PITCH;
+            }
+            if (group.count > 0) {
+                keyTop -= HOST_KEY_GROUP_GAP - HOST_KEY_GAP;
+            }
+        }
         return;
     }
     if ([placement isEqualToString:HOST_KEYS_BOTTOM]) {
         [self rowHostKeysCenteredAtY:CGRectGetMaxY(_pictureArea) + AutoStreamSize.hostKeyBar / 2];
+        return;
+    }
+
+    if ([self hasUprightKeyStrips]) {
+        [self layoutUprightHostKeys];
         return;
     }
 
@@ -960,11 +1129,13 @@ static NSInteger HostKeysFitting(CGFloat length) {
         CGFloat sideInset = MAX(safe.left, safe.right);
         BOOL hasCutout = isPhone && sideInset > 40 && bounds.size.width > bounds.size.height;
         CGFloat reach = sideInset >= HOST_KEY_ISLAND_INSET ? HOST_KEY_ISLAND_REACH : HOST_KEY_NOTCH_REACH;
-        // The interface's landscape-right is the device turned so its top is on the left. When
-        // the orientation isn't known, both bars keep clear.
+        // The interface's landscape-right is the device turned so its top is on the left.
         UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
-        BOOL islandLeft = hasCutout && orientation != UIInterfaceOrientationLandscapeLeft;
-        BOOL islandRight = hasCutout && orientation != UIInterfaceOrientationLandscapeRight;
+        // Every key keeps its place on the device: the keys are laid out for the island on the
+        // left, and turned half way round with the phone when it is on the right.
+        BOOL islandLeft = hasCutout;
+        BOOL islandRight = NO;
+        BOOL turned = hasCutout && orientation == UIInterfaceOrientationLandscapeLeft;
         // A phone on its side reports a top inset where its hidden status bar would be, but nothing
         // covers that edge (the picture fills it too), so the columns run nearly to it
         CGFloat columnTop = hasCutout ? CGRectGetMinY(bounds) + HOST_KEY_GAP : top;
@@ -980,6 +1151,14 @@ static NSInteger HostKeysFitting(CGFloat length) {
                    islandTop:islandLeft ? islandTop : 0 islandBottom:islandLeft ? islandBottom : 0 split:islandRight];
         [self columnHostKeys:sides[1] x:CGRectGetMaxX(bounds) - rightBar / 2 top:columnTop bottom:bottom
                    islandTop:islandRight ? islandTop : 0 islandBottom:islandRight ? islandBottom : 0 split:islandLeft];
+        if (turned) {
+            for (UIButton* key in _hostKeys) {
+                if (!key.hidden) {
+                    key.center = CGPointMake(CGRectGetMinX(bounds) + CGRectGetMaxX(bounds) - key.center.x,
+                                             CGRectGetMinY(bounds) + CGRectGetMaxY(bounds) - key.center.y);
+                }
+            }
+        }
     }
     else if (bottomBar >= HOST_KEY_SIZE) {
         [self rowHostKeysCenteredAtY:CGRectGetMaxY(picture) + bottomBar / 2];

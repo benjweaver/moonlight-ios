@@ -209,3 +209,18 @@ while a stream is running (`Limelight/Modern/ExternalDisplay.swift`).
   because the picture's layers belong to one view.
 - An iPad that extends its desktop to the display (Stage Manager) is a different case: the app's
   own window moves there, and the stream follows that window's size like any other resize.
+
+### Where the host keys go (added after round two)
+
+- **Three groups, always together:** this app's controls (hide keys, keyboard, touch mode,
+  search), the host's system keys, and its editing keys.
+- **Every key keeps its place on a phone.** The keys are laid out once, for the phone on its
+  side with the island on the left: the island's bar holds the app's controls, the other bar
+  the system keys below and the editing keys above. Turning the phone the other way, or
+  upright, turns that layout with it, so a key is always under the same part of the hand and
+  only its symbol turns.
+- **Upright, the picture is the same size as on its side:** it keeps a strip at the top beside
+  the island and one as tall at the bottom, and the keys go in those.
+- **An iPad's bar** has the same groups in the same reading order, with a wider gap between
+  groups and its extra keys on a group's outer end.
+- **The eye key** hides every other key and stays in its place, dimmed, to bring them back.

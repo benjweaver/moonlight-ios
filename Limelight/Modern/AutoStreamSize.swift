@@ -27,6 +27,9 @@ final class AutoStreamSize: NSObject {
     /// The thickness of a bar kept free for the host keys: a 44-point key and a 6-point gap.
     @objc static let hostKeyBar: CGFloat = 50
 
+    /// The shortest strip beside the picture that can hold a 44-point host key.
+    @objc static let minimumKeyStrip: CGFloat = 44
+
     /// Whether a stored width and height mean Automatic.
     @objc static func isAutomatic(width: Int, height: Int) -> Bool {
         width == 0 || height == 0
@@ -60,8 +63,10 @@ final class AutoStreamSize: NSObject {
     ///
     /// - A phone on its side keeps the strips at both ends free (the island is in one of them);
     ///   with the keys "in the black bars", those strips are where the keys go.
-    /// - A phone held upright keeps the top free for the island. It has no side strips, so keys
-    ///   "in the black bars" get a bar along the bottom instead.
+    /// - A phone held upright is the same picture turned: it keeps a strip at the top (the island
+    ///   is in it) and one as tall at the bottom, and keys "in the black bars" go in those. So
+    ///   the stream is the same size both ways, with its width and height swapped. A phone with
+    ///   no island or notch has no strip tall enough, and gets a bar along the bottom instead.
     /// - "Bar along the bottom" and "Bar down the side" add a bar on that edge on any device.
     @objc static func pictureInsets(viewSize: CGSize, safeArea: UIEdgeInsets, hostPlatform: String?) -> UIEdgeInsets {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
@@ -70,7 +75,11 @@ final class AutoStreamSize: NSObject {
         let placement = hostKeysPlacement()
         var insets = UIEdgeInsets.zero
 
-        if isPhone && upright {
+        let uprightStrips = isPhone && upright && safeArea.top >= minimumKeyStrip
+        if uprightStrips {
+            insets.top = safeArea.top
+            insets.bottom = safeArea.top
+        } else if isPhone && upright {
             insets.top = safeArea.top
         } else if isPhone {
             let side = max(safeArea.left, safeArea.right)
@@ -79,8 +88,8 @@ final class AutoStreamSize: NSObject {
         }
 
         if keys {
-            if placement == "bottom" || (placement == "bars" && isPhone && upright) {
-                insets.bottom = hostKeyBar + safeArea.bottom
+            if placement == "bottom" || (placement == "bars" && isPhone && upright && !uprightStrips) {
+                insets.bottom = max(insets.bottom, hostKeyBar + safeArea.bottom)
             } else if placement == "side" {
                 insets.right = max(insets.right, safeArea.right) + hostKeyBar
             }
