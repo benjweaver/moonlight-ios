@@ -20,6 +20,9 @@ final class StreamPreferenceKeys: NSObject {
     @objc static let hostKeysHidden = "hostKeysHidden"
     /// What tapping a computer does: "apps" (show its apps, the default) or "desktop" (connect to its desktop).
     @objc static let computerTapAction = "computerTapAction"
+    /// Bool. The bitrate was set by hand with the slider. Unset, the bitrate is automatic: the
+    /// one suggested for the size and frame rate a stream really has.
+    @objc static let bitrateManual = "streamBitrateManual"
     /// Bool. A stream doesn't show its hints as it starts (how to end it, how to show the keyboard).
     @objc static let hintsHidden = "streamHintsHidden"
     /// Bool. The stream stays on its side however the device is held (the Rotation Lock key).

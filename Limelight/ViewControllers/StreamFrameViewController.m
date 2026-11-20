@@ -1361,9 +1361,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [self reconnectAtSize:size];
 }
 
-// The bitrate for a stream of this size: the one the Settings screen suggests for it
+// The bitrate for a stream of this size: the one suggested for it, unless one was set by hand
 - (int)bitrateForWidth:(int)width height:(int)height frameRate:(int)frameRate {
-    return (int)[SettingsBitrate suggestedKbpsForWidth:width height:height frameRate:frameRate];
+    return (int)[SettingsBitrate streamKbpsForWidth:width height:height frameRate:frameRate];
 }
 
 // Stops the stream and starts it again as a resume of the same app at a new size, without

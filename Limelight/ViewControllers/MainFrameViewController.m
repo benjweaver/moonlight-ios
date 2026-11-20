@@ -1069,13 +1069,10 @@ static NSMutableSet* hostList;
 
     _streamConfig.bitRate = [streamSettings.bitrate intValue];
 #if !TARGET_OS_TV
-    if (automaticSize || automaticFrameRate) {
-        // The stored bitrate was chosen for whatever size was current when it was set. An
-        // Automatic stream gets the bitrate Settings suggests for the size and rate it really has.
-        _streamConfig.bitRate = (int)[SettingsBitrate suggestedKbpsForWidth:_streamConfig.width
-                                                                      height:_streamConfig.height
-                                                                   frameRate:_streamConfig.frameRate];
-    }
+    // Automatic unless set by hand: the bitrate suggested for the size and rate the stream really has
+    _streamConfig.bitRate = (int)[SettingsBitrate streamKbpsForWidth:_streamConfig.width
+                                                              height:_streamConfig.height
+                                                           frameRate:_streamConfig.frameRate];
 #endif
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;

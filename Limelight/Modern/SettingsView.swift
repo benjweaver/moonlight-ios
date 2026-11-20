@@ -140,7 +140,7 @@ struct SettingsView: View {
     }
 
     private var videoFooter: String {
-        var text = "Set the game to this resolution for the sharpest picture. Changing the resolution or frame rate resets the bitrate to the suggested one."
+        var text = "Set the game to this resolution for the sharpest picture. The bitrate is automatic, following the stream's size and frame rate, until you move its slider. Changing the resolution or frame rate makes it automatic again."
         if model.resolution == .automatic {
             text += model.automaticGrowsWithoutKeys
                 ? " Automatic is worked out when a stream starts, and is a little larger for computers that don't offer host keys."
@@ -307,7 +307,7 @@ private struct BitrateSlider: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.small) {
             LabeledContent("Bitrate") {
-                Text(Bitrate.text(model.bitrate))
+                Text(model.bitrateManual ? Bitrate.text(model.bitrate) : "Automatic (\(Bitrate.text(model.bitrate)))")
                     .monospacedDigit()
                     .foregroundStyle(Color.settingsSecondaryText)
             }
@@ -324,7 +324,14 @@ private struct BitrateSlider: View {
                 Image(systemName: "hare")
                     .accessibilityHidden(true)
             }
-            .accessibilityValue(Bitrate.spokenText(model.bitrate))
+            .accessibilityValue(model.bitrateManual ? Bitrate.spokenText(model.bitrate)
+                                : "Automatic, \(Bitrate.spokenText(model.bitrate))")
+
+            if model.bitrateManual {
+                Button("Use Automatic Bitrate") {
+                    model.useAutomaticBitrate()
+                }
+            }
         }
         .padding(.vertical, Theme.Space.xSmall)
     }

@@ -300,6 +300,17 @@ enum Bitrate {
 /// the Settings screen: `[SettingsBitrate suggestedKbpsForWidth:height:frameRate:]`.
 @objc(SettingsBitrate)
 final class SettingsBitrate: NSObject {
+    /// The bitrate a stream of this size and rate starts with: the suggested one, unless the
+    /// bitrate was set by hand in Settings, which is then used as it is.
+    @objc(streamKbpsForWidth:height:frameRate:)
+    static func streamKbps(width: Int, height: Int, frameRate: Int) -> Int {
+        if UserDefaults.standard.bool(forKey: StreamPreferenceKeys.bitrateManual),
+           let stored = DataManager().getSettings()?.bitrate?.intValue, stored > 0 {
+            return stored
+        }
+        return Bitrate.suggested(width: width, height: height, fps: frameRate)
+    }
+
     /// The bitrate in kilobits per second that Moonlight suggests for a stream of this size in
     /// pixels and frame rate. Resolve Automatic (zeros) through AutoStreamSize first.
     @objc(suggestedKbpsForWidth:height:frameRate:)
@@ -321,7 +332,31 @@ final class SettingsModel {
     /// The stored frame rate: 30, 60, 120, or 0 for Automatic.
     var frameRate: Int = 60 { didSet { if frameRate != oldValue { applySuggestedBitrate(); save() } } }
     /// An index into Bitrate.table, as a Double for the slider.
-    var bitrateIndex: Double = 12 { didSet { if bitrateIndex != oldValue { save() } } }
+    var bitrateIndex: Double = 12 {
+        didSet {
+            guard bitrateIndex != oldValue else { return }
+            if loaded && !applyingSuggestedBitrate {
+                // Moved by hand: this bitrate is used as it is from now on
+                bitrateManual = true
+            }
+            save()
+        }
+    }
+    /// Whether the bitrate was set by hand. When it wasn't, it is automatic: each stream gets the
+    /// bitrate suggested for the size and frame rate it really has.
+    private(set) var bitrateManual = false {
+        didSet {
+            guard loaded, bitrateManual != oldValue else { return }
+            UserDefaults.standard.set(bitrateManual, forKey: StreamPreferenceKeys.bitrateManual)
+        }
+    }
+    private var applyingSuggestedBitrate = false
+
+    /// Goes back to the automatic bitrate.
+    func useAutomaticBitrate() {
+        applySuggestedBitrate()
+        save()
+    }
     var codec: CodecPreference = .automatic { didSet { if codec != oldValue { save() } } }
     var hdr = false { didSet { if hdr != oldValue { save() } } }
     var smoothestVideo = false { didSet { if smoothestVideo != oldValue { save() } } }
@@ -579,8 +614,13 @@ final class SettingsModel {
         hostKeysPlacement = .current
         computerTapAction = .current
         measureAutomaticSize()
+        bitrateManual = UserDefaults.standard.bool(forKey: StreamPreferenceKeys.bitrateManual)
 
         loaded = true
+        if !bitrateManual {
+            // Show what Automatic comes to for the size and rate chosen now
+            applySuggestedBitrate()
+        }
     }
 
     /// Resets the bitrate to the suggestion for the chosen size and frame rate, as the old
@@ -589,7 +629,10 @@ final class SettingsModel {
         guard loaded else { return }
         let size = chosenSize
         let suggested = Bitrate.suggested(width: size.width, height: size.height, fps: resolvedFrameRate)
+        applyingSuggestedBitrate = true
         bitrateIndex = Double(Bitrate.index(for: suggested))
+        applyingSuggestedBitrate = false
+        bitrateManual = false
     }
 
     /// Writes every setting, as the old screen's saveSettings did. Automatic is stored as zeros.
