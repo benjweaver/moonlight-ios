@@ -598,7 +598,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:StreamPreferenceKeys.hostKeysHidden];
     [self hostKeysPlacementChanged];
     if (hidden) {
-        [_hintView showWithHints:@[@"Tap with four fingers to show the keys"] symbols:@[@"hand.tap"]];
+        [self showHints:@[@"Tap with four fingers to show the keys"] symbols:@[@"hand.tap"]];
     }
     else {
         [_hintView hide];
@@ -614,14 +614,14 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)rotationLockPressed {
     if (!_streamConfig.automaticResolution) {
         // A fixed resolution is always on its side
-        [_hintView showWithHints:@[@"A fixed resolution always stays on its side"] symbols:@[@"lock.rotation"]];
+        [self showHints:@[@"A fixed resolution always stays on its side"] symbols:@[@"lock.rotation"]];
         return;
     }
     BOOL locked = ![self rotationLocked];
     Log(LOG_I, @"%@ the stream's rotation", locked ? @"Locking" : @"Unlocking");
     [[NSUserDefaults standardUserDefaults] setBool:locked forKey:StreamPreferenceKeys.landscapeLock];
     [self updateRotationLockKey];
-    [_hintView showWithHints:@[locked ? @"The stream stays on its side" : @"The stream follows the way you hold the device"]
+    [self showHints:@[locked ? @"The stream stays on its side" : @"The stream follows the way you hold the device"]
                      symbols:@[locked ? @"lock.rotation" : @"lock.rotation.open"]];
     // The system turns the screen to an orientation that is still allowed, or back to the way
     // the device is held
@@ -1732,16 +1732,20 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [_statusCard showFailureWithTitle:title message:message canRetry:canRetry];
 }
 
+// Every hint goes through here, so Settings' Show Hints switch turns all of them off
+- (void)showHints:(NSArray<NSString*>*)hints symbols:(NSArray<NSString*>*)symbols {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.hintsHidden]) {
+        return;
+    }
+    [_hintView showWithHints:hints symbols:symbols];
+}
+
 - (void)showHints {
     if (_shownHints) {
         return;
     }
     _shownHints = YES;
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.hintsHidden]) {
-        // Turned off in Settings. What a key just did is still said (Rotation Lock, hiding the keys).
-        return;
-    }
-    [_hintView showWithHints:@[@"Swipe in from the left edge to end the stream",
+    [self showHints:@[@"Swipe in from the left edge to end the stream",
                                @"Tap with three fingers to show the keyboard"]
                      symbols:@[@"hand.draw", @"keyboard"]];
 }

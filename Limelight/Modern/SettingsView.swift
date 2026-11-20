@@ -288,7 +288,7 @@ struct SettingsView: View {
         Section {
             Toggle("Show hints", isOn: $model.hintsShown)
         } footer: {
-            SettingsFooter("As a stream starts, says how to end it and how to show the keyboard: swipe in from the left edge, and tap with three fingers.")
+            SettingsFooter("Short tips over the picture, such as how to end a stream as it starts and how to bring hidden keys back. To end a stream, swipe in from the left edge; for the keyboard, tap with three fingers; to show or hide the keys, tap with four.")
         }
 
         Section {
