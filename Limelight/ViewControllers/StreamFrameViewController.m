@@ -968,6 +968,10 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // With Automatic resolution, the stream follows the screen in any orientation; otherwise it's
 // in landscape, as the app always has been
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
     return _streamConfig.automaticResolution ? UIInterfaceOrientationMaskAll : UIInterfaceOrientationMaskLandscape;
 }

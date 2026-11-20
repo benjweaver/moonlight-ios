@@ -52,6 +52,10 @@ final class HostsNavigationController: UINavigationController {
         return type(of: controller).instanceMethod(for: getter) != UIViewController.instanceMethod(for: getter)
     }
 
+    // The status bar shows while browsing; the stream screen hides it
+    override var childForStatusBarHidden: UIViewController? { topViewController }
+    override var childForStatusBarStyle: UIViewController? { topViewController }
+
     override func pushViewController(_ viewController: UIViewController, animated: Bool) {
         // A stream that can't be shown the way the device is held: start turning now, while the
         // browsing screen (which allows every way) is still on top, so the stream screen appears
