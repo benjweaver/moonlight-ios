@@ -70,6 +70,22 @@ enum HostCardStatus: Equatable {
     }
 }
 
+/// What an online, paired computer is running, if anything.
+enum HostRunningApp {
+    /// The app's name, an empty string when something is running but its name isn't known yet,
+    /// or nil when nothing is running.
+    static func name(on host: TemporaryHost) -> String? {
+        guard HostCardStatus(host: host) == .online, let current = host.currentGame, current != "0" else { return nil }
+        let apps = host.appList as? Set<TemporaryApp> ?? []
+        return apps.first { $0.id == current }?.name ?? ""
+    }
+
+    /// The card's status words while something runs.
+    static func statusTitle(_ name: String) -> String {
+        name.isEmpty ? "Running" : "Running \(name)"
+    }
+}
+
 /// The two things an online, paired computer's card can do. One is what a tap does (the user
 /// default `computerTapAction`); the other is the card's button.
 @objc(HostCardAction)
@@ -145,6 +161,10 @@ final class HostCell: UICollectionViewCell {
     private var chipAboveButton: NSLayoutConstraint!
     /// Called when the card's button is used, by touch or by VoiceOver.
     var onAction: ((HostCardAction, UIView) -> Void)?
+    /// Quits what the computer is running. In the card's top corner, only while something runs.
+    private let quitButton = UIButton(type: .system)
+    /// Called when Quit is used, by touch or by VoiceOver.
+    var onQuit: ((UIView) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -199,7 +219,27 @@ final class HostCell: UICollectionViewCell {
         }, for: .primaryActionTriggered)
         actionButton.isHidden = true
 
-        for view in [iconView, nameLabel, chip, actionButton] {
+        var quitConfig = UIButton.Configuration.gray()
+        quitConfig.title = "Quit"
+        quitConfig.image = UIImage(systemName: "stop.fill")
+        quitConfig.baseForegroundColor = .label
+        quitConfig.imagePadding = Theme.Space.xSmall
+        quitConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .caption1)
+        quitConfig.cornerStyle = .capsule
+        quitConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = UIFont.preferredFont(forTextStyle: .subheadline)
+            return attributes
+        }
+        quitButton.configuration = quitConfig
+        quitButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.onQuit?(self)
+        }, for: .primaryActionTriggered)
+        quitButton.isHidden = true
+        quitButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        for view in [iconView, nameLabel, chip, actionButton, quitButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             contentView.addSubview(view)
         }
@@ -209,6 +249,12 @@ final class HostCell: UICollectionViewCell {
         NSLayoutConstraint.activate([
             iconView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: pad),
             iconView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: pad),
+
+            quitButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            quitButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -pad),
+            quitButton.leadingAnchor.constraint(greaterThanOrEqualTo: iconView.trailingAnchor, constant: Self.gap),
+            quitButton.heightAnchor.constraint(greaterThanOrEqualToConstant: Theme.minimumTarget),
+            quitButton.widthAnchor.constraint(greaterThanOrEqualToConstant: Theme.minimumTarget),
 
             nameLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: Self.gap),
             nameLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: pad),
@@ -265,7 +311,11 @@ final class HostCell: UICollectionViewCell {
         status = HostCardStatus(host: host)
         nameLabel.numberOfLines = Self.nameLines(for: traitCollection)
         nameLabel.text = host.name
-        statusLabel.text = status.title
+        let running = HostRunningApp.name(on: host)
+        statusLabel.text = running.map(HostRunningApp.statusTitle) ?? status.title
+        quitButton.isHidden = running == nil
+        let quitTitle = (running ?? "").isEmpty ? "Quit Running App" : "Quit \(running ?? "")"
+        quitButton.accessibilityLabel = quitTitle
 
         if let symbol = status.symbolName {
             statusSymbol.image = UIImage(systemName: symbol)
@@ -283,7 +333,7 @@ final class HostCell: UICollectionViewCell {
         iconView.tintColor = status == .offline ? UIColor.label.withAlphaComponent(0.7) : .label
 
         accessibilityLabel = host.name
-        accessibilityValue = status.title
+        accessibilityValue = statusLabel.text
         accessibilityHint = status.hint(tapAction: tapAction)
 
         // Online, paired computers offer both actions: the tap does one, the button the other
@@ -309,6 +359,13 @@ final class HostCell: UICollectionViewCell {
             chipAboveButton.isActive = false
             chipAtBottom.isActive = true
             accessibilityCustomActions = nil
+        }
+        if running != nil {
+            accessibilityCustomActions = (accessibilityCustomActions ?? []) + [UIAccessibilityCustomAction(name: quitTitle) { [weak self] _ in
+                guard let self else { return false }
+                self.onQuit?(self)
+                return true
+            }]
         }
         setNeedsUpdateConfiguration()
     }

@@ -721,6 +721,15 @@ static NSMutableSet* hostList;
         [primary addObject:[UIAction actionWithTitle:@"View All Apps" image:[UIImage systemImageNamed:@"eye"] identifier:nil handler:^(__kindof UIAction* action) {
             [self showAllAppsForHost:host view:view];
         }]];
+        TemporaryApp* running = [self findRunningApp:host];
+        if (host.currentGame != nil && ![host.currentGame isEqualToString:@"0"]) {
+            NSString* title = running != nil ? [NSString stringWithFormat:@"Quit %@", running.name] : @"Quit Running App";
+            UIAction* quit = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:@"stop.fill"] identifier:nil handler:^(__kindof UIAction* action) {
+                [self quitRunningAppOnHost:host];
+            }];
+            quit.attributes = UIMenuElementAttributesDestructive;
+            [primary addObject:quit];
+        }
         if (host.isNvidiaServerSoftware) {
             [help addObject:[self gameStreamEndOfServiceAction]];
         }
@@ -1658,6 +1667,27 @@ static NSMutableSet* hostList;
 
 - (UIMenu *)hostsGrid:(HostsGrid *)grid menuForHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
     return [self menuForHost:host sourceView:sourceView];
+}
+
+- (void)hostsGrid:(HostsGrid *)grid didChooseQuitForHost:(TemporaryHost *)host sourceView:(UIView *)sourceView {
+    [self quitRunningAppOnHost:host];
+}
+
+// Quits whatever the computer is running, from the Computers screen
+- (void)quitRunningAppOnHost:(TemporaryHost*)host {
+    NSString* current = host.currentGame;
+    if (current == nil || [current isEqualToString:@"0"]) {
+        return;
+    }
+    TemporaryApp* app = [self findRunningApp:host];
+    if (app == nil) {
+        // Its app list hasn't been fetched yet; the computer only needs to be told to quit
+        app = [[TemporaryApp alloc] init];
+        app.id = current;
+        app.name = @"the running app";
+        app.host = host;
+    }
+    [self quitRunningApp:app thenStartApp:app];
 }
 
 - (void)hostsGridDidPullToRefresh:(HostsGrid *)grid {

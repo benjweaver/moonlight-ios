@@ -20,6 +20,10 @@ import UIKit
     @objc(hostsGrid:didChooseAction:forHost:sourceView:)
     func hostsGrid(_ grid: HostsGrid, didChoose action: HostCardAction, for host: TemporaryHost, sourceView: UIView)
 
+    /// The card's Quit button: quit what the computer is running.
+    @objc(hostsGrid:didChooseQuitForHost:sourceView:)
+    func hostsGrid(_ grid: HostsGrid, didChooseQuitFor host: TemporaryHost, sourceView: UIView)
+
     @objc(hostsGridDidPullToRefresh:)
     func hostsGridDidPullToRefresh(_ grid: HostsGrid)
 
@@ -34,7 +38,7 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
     private let collectionView: UICollectionView
     private var dataSource: UICollectionViewDiffableDataSource<Int, String>!
     private var hostsByID: [String: TemporaryHost] = [:]
-    private var shownStatus: [String: (name: String, status: HostCardStatus)] = [:]
+    private var shownStatus: [String: (name: String, status: HostCardStatus, running: String?)] = [:]
     private var stateTimer: Timer?
     /// What a tap on an online, paired card does, as last shown
     private var tapAction = HostCardAction.tapAction
@@ -60,6 +64,10 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
             cell.onAction = { [weak self, weak host] action, view in
                 guard let self, let host else { return }
                 self.delegate?.hostsGrid(self, didChoose: action, for: host, sourceView: view)
+            }
+            cell.onQuit = { [weak self, weak host] view in
+                guard let self, let host else { return }
+                self.delegate?.hostsGrid(self, didChooseQuitFor: host, sourceView: view)
             }
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, id in
@@ -136,6 +144,7 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         let changed = ids.filter { id in
             guard let shown = shownStatus[id], let host = byID[id] else { return false }
             return shown.name != host.name || shown.status != HostCardStatus(host: host)
+                || shown.running != HostRunningApp.name(on: host)
         }
         snapshot.reconfigureItems(changed)
         rememberShownStatus()
@@ -175,6 +184,7 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         let changed = snapshot.itemIdentifiers.filter { id in
             guard let host = hostsByID[id], let shown = shownStatus[id] else { return false }
             return shown.name != host.name || shown.status != HostCardStatus(host: host)
+                || shown.running != HostRunningApp.name(on: host)
         }
         guard !changed.isEmpty else { return }
         snapshot.reconfigureItems(changed)
@@ -184,7 +194,9 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
     }
 
     private func rememberShownStatus() {
-        shownStatus = hostsByID.mapValues { (name: $0.name, status: HostCardStatus(host: $0)) }
+        shownStatus = hostsByID.mapValues {
+            (name: $0.name, status: HostCardStatus(host: $0), running: HostRunningApp.name(on: $0))
+        }
     }
 
     private func updateEmptyState() {
