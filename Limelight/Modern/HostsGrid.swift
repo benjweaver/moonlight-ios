@@ -171,7 +171,45 @@ final class HostsGrid: NSObject, UICollectionViewDelegate {
         snapshot.reloadItems(snapshot.itemIdentifiers)
         dataSource.apply(snapshot, animatingDifferences: false)
         collectionView.collectionViewLayout.invalidateLayout()
+        scrollToTop()
+        // The header's height isn't settled while this screen is on its way back (it is shorter
+        // on a phone held sideways), and a top worked out too early leaves the cards tucked under
+        // it. Do it again once the screen is laid out, and once it has finished appearing.
+        for delay in [0.0, 0.5, 1.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.scrollToTop()
+            }
+        }
+    }
+
+    /// Has the navigation stack place its bar again. Coming back sideways from the stream (which
+    /// hides the status bar) leaves the bar drawn lower than the safe area says, so the first row
+    /// rests under it; showing the bar afresh puts the two back in step.
+    private func refreshHeader() {
+        guard let nav = viewController?.navigationController, !nav.isNavigationBarHidden,
+              nav.topViewController === viewController else { return }
+        nav.setNavigationBarHidden(true, animated: false)
+        nav.setNavigationBarHidden(false, animated: false)
+        nav.view.setNeedsLayout()
+        nav.view.layoutIfNeeded()
+    }
+
+    /// Puts the first row just under the header, unless the user is scrolling.
+    private func scrollToTop() {
+        guard !collectionView.isDragging, !collectionView.isDecelerating else { return }
+        collectionView.layoutIfNeeded()
         collectionView.setContentOffset(CGPoint(x: 0, y: -collectionView.adjustedContentInset.top), animated: false)
+    }
+
+    /// After the screen turns: a grid that was at the top stays at the top, under the new header.
+    @objc func settleAfterTurn() {
+        refreshHeader()
+        let rest = -collectionView.adjustedContentInset.top
+        let fits = collectionView.contentSize.height + collectionView.adjustedContentInset.bottom <= collectionView.bounds.height + rest
+        // Within a header's height of the top counts as at the top
+        if fits || collectionView.contentOffset.y < rest + 120 {
+            scrollToTop()
+        }
     }
 
     @objc func stopWatchingStates() {

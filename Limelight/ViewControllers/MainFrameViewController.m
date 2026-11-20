@@ -1899,9 +1899,22 @@ static NSMutableSet* hostList;
     [_discMan stopDiscovery];
 }
 
+#if !TARGET_OS_TV
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [self->_hostsGrid settleAfterTurn];
+    }];
+}
+#endif
+
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
+#if !TARGET_OS_TV
+    // Back from a stream, the header has only now reached its height for the way the device is held
+    [_hostsGrid settleAfterTurn];
+#endif
 
 #if TARGET_OS_TV
     [self.navigationController setNavigationBarHidden:NO animated:YES];
