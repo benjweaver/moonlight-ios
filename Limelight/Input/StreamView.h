@@ -34,6 +34,10 @@
 - (void) showOnScreenControls;
 - (OnScreenControlsLevel) getCurrentOscState;
 
+// Where the renderer puts its video layers when that isn't this view: the view on a connected
+// display. Nil for this view. Read when a stream starts.
+@property (nonatomic, weak) UIView* videoLayerHost;
+
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
 - (BOOL) isNativeTouchActive;

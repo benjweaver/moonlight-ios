@@ -194,3 +194,18 @@ With Automatic resolution, the stream follows the screen it is on.
   the same app at the new size, showing that it is resizing. A stream at a fixed resolution
   stays in landscape and never reconnects by itself.
 - A stream started from an upright phone with Automatic starts upright.
+
+### A connected display
+
+A display connected by cable or AirPlay, which the system mirrors to, takes the stream's picture
+while a stream is running (`Limelight/Modern/ExternalDisplay.swift`).
+
+- The picture fills the display. This device keeps the touch surface, the host keys, and a
+  notice saying where the picture went. When no stream is running the app shows nothing on the
+  display, so the system mirrors as usual.
+- With Automatic resolution or frame rate, the stream takes the display's size and rate. A fixed
+  resolution is kept and fitted to the display.
+- Connecting or disconnecting the display during a stream reconnects it, as a resize does,
+  because the picture's layers belong to one view.
+- An iPad that extends its desktop to the display (Stage Manager) is a different case: the app's
+  own window moves there, and the stream follows that window's size like any other resize.

@@ -110,6 +110,8 @@
     BOOL _pictureShown;      // The first frame has arrived
     BOOL _reconnecting;      // Reconnecting at a new size (Automatic resolution)
     BOOL _resizePending;     // The size changed again while that couldn't be acted on
+    BOOL _displayMovePending;  // A display was connected or disconnected; the picture has to move
+    ExternalDisplayNotice *_externalNotice;  // Shown here while the picture is on a connected display
     NSUInteger _resizeGeneration;  // Cancels a pending size check
     CGRect _pictureArea;     // Where the stream view goes: the screen less pictureInsets
     BOOL _watchingDeviceOrientation;
@@ -284,6 +286,22 @@
     if (self.previewState == nil)
 #endif
     {
+#if !TARGET_OS_TV
+        [self useExternalDisplayIfConnected];
+        if ([ExternalDisplay isConnected] && (_streamConfig.automaticResolution || _streamConfig.automaticFrameRate)) {
+            // Automatic was worked out for this device's screen; the picture is going to the display
+            CGSize size = [self automaticPixelSize];
+            _streamConfig.width = (int)size.width;
+            _streamConfig.height = (int)size.height;
+            _streamConfig.frameRate = [self automaticFrameRate];
+            _streamConfig.bitRate = [self bitrateForWidth:_streamConfig.width height:_streamConfig.height frameRate:_streamConfig.frameRate];
+            [_streamView updateStreamAspectRatio];
+        }
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(externalDisplayChanged:)
+                                                     name:ExternalDisplay.didChangeNotification
+                                                   object:nil];
+#endif
         _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
                                                 renderView:_streamView
                                        connectionCallbacks:self];
@@ -1007,7 +1025,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 // The picture's area changed size. With Automatic resolution, once it has kept its new size for
 // a moment, the stream reconnects at that size.
 - (void)pictureAreaResized {
-    if (!_streamConfig.automaticResolution) {
+    if (!_streamConfig.automaticResolution && !_displayMovePending) {
         return;
     }
     [self scheduleResizeCheck];
@@ -1022,8 +1040,64 @@ static NSInteger HostKeysFitting(CGFloat length) {
     });
 }
 
+// A display was connected or disconnected. The picture's layers belong to one view, so the stream
+// reconnects to move it, at the new display's size and rate when those are Automatic.
+- (void)externalDisplayChanged:(NSNotification*)notification {
+    if (_tornDown || _leaving) {
+        return;
+    }
+    _displayMovePending = YES;
+    [self scheduleResizeCheck];
+}
+
+// Sends the next connection's picture to a connected display, or back to this screen
+- (void)useExternalDisplayIfConnected {
+    UIView* host = [ExternalDisplay pictureView];
+    _streamView.videoLayerHost = host;
+    if (host == nil) {
+        [ExternalDisplay hide];
+        [_externalNotice removeFromSuperview];
+        _externalNotice = nil;
+        return;
+    }
+    if (_externalNotice == nil) {
+        _externalNotice = [[ExternalDisplayNotice alloc] initWithFrame:CGRectZero];
+        _externalNotice.translatesAutoresizingMaskIntoConstraints = NO;
+        // Just above the stream view (or the scroll view it zooms in), under the keys and overlays
+        UIView* below = _streamView;
+        while (below.superview != nil && below.superview != self.view) {
+            below = below.superview;
+        }
+        if (below.superview == self.view) {
+            [self.view insertSubview:_externalNotice aboveSubview:below];
+        }
+        else {
+            [self.view addSubview:_externalNotice];
+        }
+        UILayoutGuide* safe = self.view.safeAreaLayoutGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [_externalNotice.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+            [_externalNotice.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+            [_externalNotice.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:80],
+            [_externalNotice.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:16],
+        ]];
+    }
+}
+
+// The frame rate for the screen the picture is on
+- (int)automaticFrameRate {
+    if ([ExternalDisplay isConnected]) {
+        return (int)[ExternalDisplay frameRate];
+    }
+    UIScreen* screen = self.view.window.screen ?: UIScreen.mainScreen;
+    return (int)[AutoStreamSize frameRateWithStored:0 screen:screen];
+}
+
 // The stream's size for the screen as it is now
 - (CGSize)automaticPixelSize {
+    if ([ExternalDisplay isConnected]) {
+        return [ExternalDisplay pixelSize];
+    }
     CGFloat scale = self.view.window.screen.scale ?: self.traitCollection.displayScale;
     return [AutoStreamSize pixelSizeWithViewSize:self.view.bounds.size safeArea:self.view.safeAreaInsets
                                            scale:scale hostPlatform:_streamConfig.hostPlatform];
@@ -1032,7 +1106,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)reconnectIfSizeChanged {
     // Only a stream that's showing its picture: while starting, the first frame checks again,
     // and a failure is left for the user to retry or close
-    if (!_streamConfig.automaticResolution || _tornDown || _leaving || !_pictureShown || _statusCard != nil) {
+    if ((!_streamConfig.automaticResolution && !_displayMovePending) || _tornDown || _leaving || !_pictureShown || _statusCard != nil) {
         return;
     }
     if (_reconnecting || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
@@ -1040,8 +1114,8 @@ static NSInteger HostKeysFitting(CGFloat length) {
         _resizePending = YES;
         return;
     }
-    CGSize size = [self automaticPixelSize];
-    if ((int)size.width == _streamConfig.width && (int)size.height == _streamConfig.height) {
+    CGSize size = _streamConfig.automaticResolution ? [self automaticPixelSize] : CGSizeMake(_streamConfig.width, _streamConfig.height);
+    if ((int)size.width == _streamConfig.width && (int)size.height == _streamConfig.height && !_displayMovePending) {
         return;
     }
     [self reconnectAtSize:size];
@@ -1058,12 +1132,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)reconnectAtSize:(CGSize)size {
     int width = (int)size.width;
     int height = (int)size.height;
-    UIScreen* screen = self.view.window.screen ?: UIScreen.mainScreen;
-    int frameRate = _streamConfig.automaticFrameRate ? (int)[AutoStreamSize frameRateWithStored:0 screen:screen] : _streamConfig.frameRate;
+    int frameRate = _streamConfig.automaticFrameRate ? [self automaticFrameRate] : _streamConfig.frameRate;
     Log(LOG_I, @"Reconnecting at %dx%d %d FPS to follow the screen (was %dx%d %d FPS)",
         width, height, frameRate, _streamConfig.width, _streamConfig.height, _streamConfig.frameRate);
     _reconnecting = YES;
     _resizePending = NO;
+    _displayMovePending = NO;
 
     // Nothing held down carries over to the new connection
     [_streamView cancelInputForReconnect];
@@ -1077,6 +1151,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _streamConfig.frameRate = frameRate;
     [_streamView retireVideoLayers];
     [_streamView updateStreamAspectRatio];
+    [self useExternalDisplayIfConnected];
     [self showResizeOverlay];
     [self.view setNeedsLayout];
 
@@ -1165,6 +1240,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [_hintView hide];
         [_streamView tearDown];
         [self stopStreamForGood];
+        [ExternalDisplay hide];
 #else
         [_streamMan stopStream];
 #endif

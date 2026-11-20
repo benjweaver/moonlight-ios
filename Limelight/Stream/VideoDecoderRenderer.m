@@ -26,6 +26,8 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     // screen alive. The view is only used on the main thread; stopNotifying clears _callbacks from
     // any thread (weak loads and stores are atomic).
     __weak StreamView* _view;
+    // The view the video layers go in: the stream view, or the view on a connected display
+    __weak UIView* _layerHost;
     __weak id<ConnectionCallbacks> _callbacks;
     float _streamAspectRatio;
     
@@ -52,6 +54,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 - (void)reinitializeDisplayLayer
 {
     CALayer *oldLayer = displayLayer;
+    UIView* host = _layerHost;
     
     displayLayer = [[AVSampleBufferDisplayLayer alloc] init];
     displayLayer.backgroundColor = [UIColor blackColor].CGColor;
@@ -62,12 +65,12 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     // touch location to be wrong in StreamView if the aspect ratio of the host
     // desktop doesn't match the aspect ratio of the stream.
     CGSize videoSize;
-    if (_view.bounds.size.width > _view.bounds.size.height * _streamAspectRatio) {
-        videoSize = CGSizeMake(_view.bounds.size.height * _streamAspectRatio, _view.bounds.size.height);
+    if (host.bounds.size.width > host.bounds.size.height * _streamAspectRatio) {
+        videoSize = CGSizeMake(host.bounds.size.height * _streamAspectRatio, host.bounds.size.height);
     } else {
-        videoSize = CGSizeMake(_view.bounds.size.width, _view.bounds.size.width / _streamAspectRatio);
+        videoSize = CGSizeMake(host.bounds.size.width, host.bounds.size.width / _streamAspectRatio);
     }
-    displayLayer.position = CGPointMake(CGRectGetMidX(_view.bounds), CGRectGetMidY(_view.bounds));
+    displayLayer.position = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
     displayLayer.bounds = CGRectMake(0, 0, videoSize.width, videoSize.height);
     displayLayer.videoGravity = AVLayerVideoGravityResize;
 
@@ -77,10 +80,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     if (oldLayer != nil) {
         // Switch out the old display layer with the new one
-        [_view.layer replaceSublayer:oldLayer with:displayLayer];
+        [host.layer replaceSublayer:oldLayer with:displayLayer];
     }
     else {
-        [_view.layer addSublayer:displayLayer];
+        [host.layer addSublayer:displayLayer];
     }
     
     if (formatDesc != nil) {
@@ -95,6 +98,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     _renderLock = OS_UNFAIR_LOCK_INIT;
     _view = view;
+    _layerHost = view.videoLayerHost ?: view;
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
     framePacing = useFramePacing;

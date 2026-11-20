@@ -35,6 +35,14 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 }
 
 - (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession options:(UISceneConnectionOptions *)options {
+#if !TARGET_OS_TV
+    if ([connectingSceneSession.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]) {
+        // A display the system mirrors to. The stream's picture goes there; see ExternalDisplay.swift
+        UISceneConfiguration* configuration = [[UISceneConfiguration alloc] initWithName:@"External Display" sessionRole:connectingSceneSession.role];
+        configuration.delegateClass = [ExternalDisplaySceneDelegate class];
+        return configuration;
+    }
+#endif
     return connectingSceneSession.configuration;
 }
 
