@@ -128,7 +128,7 @@
     dispatch_queue_t _shortcutQueue;
     UIImpactFeedbackGenerator *_hostKeyFeedback;
     UIButton *_touchModeKey;
-    UIButton *_keysToggleKey;   // Hides the keys; the one key left when they are hidden, to show them
+    UIButton *_rotationLockKey; // Keeps the stream on its side however the device is held
 #endif
 }
 
@@ -560,7 +560,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
                                     identifier:nil handler:^(UIAction* chosen) {
         [weakSelf setHostKeysHidden:YES];
     }];
-    hide.subtitle = @"Tap the eye or tap with four fingers to show them";
+    hide.subtitle = @"Tap with four fingers to show them";
     UIMenu* hiding = [UIMenu menuWithTitle:@"" image:nil identifier:nil
                                    options:UIMenuOptionsDisplayInline children:@[hide]];
     return [UIMenu menuWithTitle:@"Host Keys" children:@[modes, placements, hiding]];
@@ -590,35 +590,50 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
     Log(LOG_I, @"%@ the host keys", hidden ? @"Hiding" : @"Showing");
     [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:StreamPreferenceKeys.hostKeysHidden];
-    [self updateKeysToggleKey];
     [self hostKeysPlacementChanged];
     if (hidden) {
-        [_hintView showWithHints:@[@"Tap the eye, or tap with four fingers, to show the keys"] symbols:@[@"eye"]];
+        [_hintView showWithHints:@[@"Tap with four fingers to show the keys"] symbols:@[@"hand.tap"]];
     }
     else {
         [_hintView hide];
     }
 }
 
-- (void)keysTogglePressed {
-    [self setHostKeysHidden:[self hostKeysShown]];
+// This app's own rotation lock, apart from the device's: the stream stays on its side however the
+// device is held, and follows the device again when it is off. Saved for the next stream.
+- (BOOL)rotationLocked {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.landscapeLock];
 }
 
-// The toggle hides the keys while they show. Hidden, it is the one key left, dimmed so it stays
-// out of a game's way, and shows them again.
-- (void)updateKeysToggleKey {
-    if (_keysToggleKey == nil) {
+- (void)rotationLockPressed {
+    if (!_streamConfig.automaticResolution) {
+        // A fixed resolution is always on its side
+        [_hintView showWithHints:@[@"A fixed resolution always stays on its side"] symbols:@[@"lock.rotation"]];
         return;
     }
-    BOOL shown = [self hostKeysShown];
-    UIButtonConfiguration* config = _keysToggleKey.configuration;
-    config.image = [UIImage systemImageNamed:shown ? @"eye.slash" : @"eye"
+    BOOL locked = ![self rotationLocked];
+    Log(LOG_I, @"%@ the stream's rotation", locked ? @"Locking" : @"Unlocking");
+    [[NSUserDefaults standardUserDefaults] setBool:locked forKey:StreamPreferenceKeys.landscapeLock];
+    [self updateRotationLockKey];
+    [_hintView showWithHints:@[locked ? @"The stream stays on its side" : @"The stream follows the way you hold the device"]
+                     symbols:@[locked ? @"lock.rotation" : @"lock.rotation.open"]];
+    // The system turns the screen to an orientation that is still allowed, or back to the way
+    // the device is held
+    [self setNeedsUpdateOfSupportedInterfaceOrientations];
+    [self.navigationController setNeedsUpdateOfSupportedInterfaceOrientations];
+}
+
+- (void)updateRotationLockKey {
+    if (_rotationLockKey == nil) {
+        return;
+    }
+    BOOL locked = !_streamConfig.automaticResolution || [self rotationLocked];
+    UIButtonConfiguration* config = _rotationLockKey.configuration;
+    config.image = [UIImage systemImageNamed:locked ? @"lock.rotation" : @"lock.rotation.open"
                            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
-    _keysToggleKey.configuration = config;
-    _keysToggleKey.alpha = shown ? 1.0 : 0.65;  // Still 5:1 on the black bar
-    _keysToggleKey.accessibilityLabel = shown ? @"Hide Keys" : @"Show Keys";
-    _keysToggleKey.largeContentTitle = _keysToggleKey.accessibilityLabel;
-    _keysToggleKey.largeContentImage = config.image;
+    _rotationLockKey.configuration = config;
+    _rotationLockKey.accessibilityValue = locked ? @"On" : @"Off";
+    _rotationLockKey.largeContentImage = config.image;
 }
 
 // From StreamView: four fingers tapped the screen, and none of it reached the host
@@ -827,10 +842,10 @@ static NSInteger HostKeysFitting(CGFloat length) {
             [self hostKeyWithSymbol:@"folder" label:@"File Explorer" key:VK_E modifiers:command side:HOST_KEY_RIGHT],
         ];
     }
-    // First, so it is always among the keys that fit, and sits in the same corner either way
-    _keysToggleKey = [self hostKeyWithSymbol:@"eye.slash" label:@"Hide Keys" action:@selector(keysTogglePressed) side:HOST_KEY_LEFT];
-    _hostKeys = [@[_keysToggleKey] arrayByAddingObjectsFromArray:_hostKeys];
-    [self updateKeysToggleKey];
+    // First, so it is always among the keys that fit
+    _rotationLockKey = [self hostKeyWithSymbol:@"lock.rotation.open" label:@"Rotation Lock" action:@selector(rotationLockPressed) side:HOST_KEY_LEFT];
+    _hostKeys = [@[_rotationLockKey] arrayByAddingObjectsFromArray:_hostKeys];
+    [self updateRotationLockKey];
     [self.view setNeedsLayout];
 }
 
@@ -1051,26 +1066,6 @@ static NSInteger HostKeysFitting(CGFloat length) {
     for (UIButton* key in _hostKeys) {
         key.hidden = YES;
     }
-    if (_keysToggleKey == nil || ![self hostHasKeys]) {
-        return;
-    }
-    // Only the toggle stays. On a phone with the keys in its black bars, it keeps the spot it has
-    // among the keys; anywhere else it goes over the picture's bottom corner.
-    BOOL isPhone = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
-    if (isPhone && [[AutoStreamSize hostKeysPlacement] isEqualToString:HOST_KEYS_IN_BARS]) {
-        [self placeShownHostKeys];
-        BOOL placed = !_keysToggleKey.hidden;
-        for (UIButton* key in _hostKeys) {
-            key.hidden = key != _keysToggleKey || !placed;
-        }
-        if (placed) {
-            return;
-        }
-    }
-    CGRect bounds = self.view.bounds;
-    UIEdgeInsets safe = self.view.safeAreaInsets;
-    [self placeHostKey:_keysToggleKey atX:CGRectGetMaxX(bounds) - MAX(safe.right, HOST_KEY_GAP) - HOST_KEY_SIZE / 2
-                     y:CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP) - HOST_KEY_SIZE];
 }
 
 // Places the keys as they are when shown
@@ -1187,7 +1182,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 }
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return _streamConfig.automaticResolution ? UIInterfaceOrientationMaskAll : UIInterfaceOrientationMaskLandscape;
+    return _streamConfig.automaticResolution && ![self rotationLocked] ? UIInterfaceOrientationMaskAll : UIInterfaceOrientationMaskLandscape;
 }
 
 // The part of the picture inside the safe area, where the overlays go. The host keys are always

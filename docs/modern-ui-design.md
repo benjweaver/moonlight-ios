@@ -212,8 +212,8 @@ while a stream is running (`Limelight/Modern/ExternalDisplay.swift`).
 
 ### Where the host keys go (added after round two)
 
-- **Three groups, always together:** this app's controls (hide keys, keyboard, touch mode,
-  search), the host's system keys, and its editing keys.
+- **Three groups, always together:** this app's controls (rotation lock, keyboard, touch
+  mode, search), the host's system keys, and its editing keys.
 - **Every key keeps its place on a phone.** The keys are laid out once, for the phone on its
   side with the island on the left: the island's bar holds the app's controls, the other bar
   the system keys below and the editing keys above. Turning the phone the other way, or
@@ -223,4 +223,6 @@ while a stream is running (`Limelight/Modern/ExternalDisplay.swift`).
   the island and one as tall at the bottom, and the keys go in those.
 - **An iPad's bar** has the same groups in the same reading order, with a wider gap between
   groups and its extra keys on a group's outer end.
-- **The eye key** hides every other key and stays in its place, dimmed, to bring them back.
+- **Rotation Lock** is the first of the app's controls: the stream stays on its side however
+  the device is held, apart from the device's own lock (`streamLandscapeLock`).
+- **Hiding the keys** is the four-finger tap or the touch-and-hold menu. There is no key for it.

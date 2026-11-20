@@ -20,6 +20,8 @@ final class StreamPreferenceKeys: NSObject {
     @objc static let hostKeysHidden = "hostKeysHidden"
     /// What tapping a computer does: "apps" (show its apps, the default) or "desktop" (connect to its desktop).
     @objc static let computerTapAction = "computerTapAction"
+    /// Bool. The stream stays on its side however the device is held (the Rotation Lock key).
+    @objc static let landscapeLock = "streamLandscapeLock"
 }
 
 @objc(AutoStreamSize)
