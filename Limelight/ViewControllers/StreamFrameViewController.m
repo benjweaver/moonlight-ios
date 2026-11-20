@@ -310,6 +310,12 @@
         [opQueue addOperation:_streamMan];
     }
     
+#if !TARGET_OS_TV
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(deviceOrientationChanged:)
+                                                 name:UIDeviceOrientationDidChangeNotification
+                                               object:nil];
+#endif
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
                                                  name:UIApplicationWillResignActiveNotification
@@ -1168,6 +1174,27 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self layoutStreamScreen];
+}
+
+// A phone flipped from one side straight to the other keeps its size and its safe area, so nothing
+// else lays the screen out again, and the island would land on keys placed for the other side.
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [self layoutHostKeys];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [self layoutHostKeys];
+    }];
+}
+
+// The same, in case the system turns the screen without a size transition
+- (void)deviceOrientationChanged:(NSNotification*)notification {
+    [self layoutHostKeys];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self->_tornDown) {
+            [self layoutHostKeys];
+        }
+    });
 }
 
 - (void)viewSafeAreaInsetsDidChange {
