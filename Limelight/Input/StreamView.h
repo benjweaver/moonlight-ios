@@ -44,6 +44,8 @@
 - (CGSize) getVideoAreaSize;
 - (void) toggleKeyboard;
 - (void) cancelAllNativeTouches;
+- (void) setOnScreenControlsArea:(CGRect)area;
+- (void) resetOnScreenControls;
 // Touchscreen (absolute) or Touchpad (relative), which can change while streaming
 - (BOOL) isAbsoluteTouchMode;
 - (void) setAbsoluteTouchMode:(BOOL)absolute;

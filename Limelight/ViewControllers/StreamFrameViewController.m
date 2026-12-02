@@ -521,6 +521,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     // The stream view also does this when its bounds change; this covers a layer added since
     [_streamView layoutVideoLayers];
     [self layoutHostKeys];
+    [self layoutOnScreenControlsArea];
     [self layoutOverlays];
 }
 
@@ -662,6 +663,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [self updateScrollGestures];
     [self updateTouchModeKey];
     [self refreshHostKeyMenus];
+    if (@available(iOS 11.0, *)) {
+        [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+    }
 #if DEBUG
     if (self.previewState != nil) {
         return;  // The preview leaves the saved settings alone
@@ -1063,14 +1067,69 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 - (void)layoutHostKeys {
     if (_hostKeys == nil) {
+        [self layoutOnScreenControlsArea];
         return;
     }
     if ([self hostKeysShown]) {
         [self placeShownHostKeys];
+    }
+    else {
+        for (UIButton* key in _hostKeys) {
+            key.hidden = YES;
+        }
+    }
+    [self layoutOnScreenControlsArea];
+}
+
+// Keeps the on-screen controls inside the picture area, safe area, and strictly clear of
+// every visible host key in all placements (bars, bottom, side) and orientations.
+- (void)layoutOnScreenControlsArea {
+    if (_streamView == nil || CGRectIsEmpty(_pictureArea)) {
         return;
     }
+    CGRect bounds = self.view.bounds;
+    CGRect oscArea = _pictureArea;
+    CGRect safe = UIEdgeInsetsInsetRect(bounds, self.view.safeAreaInsets);
+    CGRect safePicture = CGRectIntersection(oscArea, safe);
+    if (!CGRectIsNull(safePicture) && safePicture.size.width >= 200.0 && safePicture.size.height >= 160.0) {
+        oscArea = safePicture;
+    }
+
     for (UIButton* key in _hostKeys) {
-        key.hidden = YES;
+        if (key.hidden) {
+            continue;
+        }
+        CGRect paddedKey = CGRectInset(key.frame, -6.0, -6.0);
+        if (!CGRectIntersectsRect(oscArea, paddedKey)) {
+            continue;
+        }
+        CGFloat leftTrim = CGRectGetMaxX(paddedKey) - CGRectGetMinX(oscArea);
+        CGFloat rightTrim = CGRectGetMaxX(oscArea) - CGRectGetMinX(paddedKey);
+        CGFloat topTrim = CGRectGetMaxY(paddedKey) - CGRectGetMinY(oscArea);
+        CGFloat bottomTrim = CGRectGetMaxY(oscArea) - CGRectGetMinY(paddedKey);
+
+        CGFloat dLeft = CGRectGetMidX(paddedKey) - CGRectGetMinX(bounds);
+        CGFloat dRight = CGRectGetMaxX(bounds) - CGRectGetMidX(paddedKey);
+        CGFloat dTop = CGRectGetMidY(paddedKey) - CGRectGetMinY(bounds);
+        CGFloat dBottom = CGRectGetMaxY(bounds) - CGRectGetMidY(paddedKey);
+        CGFloat minEdgeDist = MIN(MIN(dLeft, dRight), MIN(dTop, dBottom));
+
+        if (minEdgeDist == dLeft && leftTrim > 0 && leftTrim < oscArea.size.width - 100.0) {
+            oscArea.origin.x += leftTrim;
+            oscArea.size.width -= leftTrim;
+        } else if (minEdgeDist == dRight && rightTrim > 0 && rightTrim < oscArea.size.width - 100.0) {
+            oscArea.size.width -= rightTrim;
+        } else if (minEdgeDist == dTop && topTrim > 0 && topTrim < oscArea.size.height - 100.0) {
+            oscArea.origin.y += topTrim;
+            oscArea.size.height -= topTrim;
+        } else if (minEdgeDist == dBottom && bottomTrim > 0 && bottomTrim < oscArea.size.height - 100.0) {
+            oscArea.size.height -= bottomTrim;
+        }
+    }
+
+    CGRect oscInStream = CGRectIntersection([self.view convertRect:oscArea toView:_streamView], _streamView.bounds);
+    if (!CGRectIsNull(oscInStream) && !CGRectIsEmpty(oscInStream)) {
+        [_streamView setOnScreenControlsArea:oscInStream];
     }
 }
 
@@ -1586,6 +1645,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     // Closing the keyboard lets go of held modifiers while the connection can still send that
     [_streamView closeKeyboard];
     [_streamView cancelAllNativeTouches];
+    [_streamView resetOnScreenControls];
 #endif
     
     // Reset display mode back to default
@@ -1773,6 +1833,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)applicationWillResignActive:(NSNotification *)notification {
 #if !TARGET_OS_TV
     [_streamView cancelAllNativeTouches];
+    [_streamView resetOnScreenControls];
 #endif
     
     if (_inactivityTimer != nil) {

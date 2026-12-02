@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 @class ControllerSupport;
 @class StreamConfiguration;
@@ -26,11 +27,17 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 };
 
 - (id) initWithView:(UIView*)view controllerSup:(ControllerSupport*)controllerSupport streamConfig:(StreamConfiguration*)streamConfig;
-- (BOOL) handleTouchDownEvent:(NSSet*)touches;
-- (BOOL) handleTouchUpEvent:(NSSet*)touches;
-- (BOOL) handleTouchMovedEvent:(NSSet*)touches;
+- (NSSet<UITouch *> *) handleTouchDownEvent:(NSSet<UITouch *> *)touches;
+- (NSSet<UITouch *> *) handleTouchMovedEvent:(NSSet<UITouch *> *)touches;
+- (NSSet<UITouch *> *) handleTouchUpEvent:(NSSet<UITouch *> *)touches;
+- (NSSet<UITouch *> *) handleTouchCancelledEvent:(NSSet<UITouch *> *)touches;
 - (void) setLevel:(OnScreenControlsLevel)level;
 - (OnScreenControlsLevel) getLevel;
 - (void) show;
+- (void) setControlBounds:(CGRect)controlBounds;
+- (void) updateLayout;
+- (void) resetAllInputs;
+- (void) tearDown;
+- (BOOL) hasActiveTouches;
 
 @end
