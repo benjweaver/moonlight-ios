@@ -2039,7 +2039,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 8.0;
+    stack.spacing = 6.0;
     [scrollView addSubview:stack];
 
     // Title
@@ -2075,7 +2075,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     UISegmentedControl *modeControl = [[UISegmentedControl alloc] initWithFrame:CGRectZero actions:@[offAction, autoAction, simpleAction, fullAction]];
     modeControl.apportionsSegmentWidthsByContent = YES;
     modeControl.accessibilityLabel = @"On-screen controls mode";
-    [modeControl.heightAnchor constraintGreaterThanOrEqualToConstant:40.0].active = YES;
+    [modeControl.heightAnchor constraintGreaterThanOrEqualToConstant:36.0].active = YES;
     [stack addArrangedSubview:modeControl];
     _modeSegmentedControl = modeControl;
     [self syncSettingsCardModeSelection];
@@ -2090,7 +2090,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _opacitySlider.value = _userOpacity;
     _opacitySlider.accessibilityLabel = @"Opacity";
     _opacitySlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", (int)lroundf(_userOpacity * 100.0f)];
-    [_opacitySlider.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+    [_opacitySlider.heightAnchor constraintGreaterThanOrEqualToConstant:36.0].active = YES;
     [_opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Opacity" valueLabel:_opacityValueLabel slider:_opacitySlider]];
 
@@ -2104,7 +2104,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _scaleSlider.value = _userScale;
     _scaleSlider.accessibilityLabel = @"Size";
     _scaleSlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", (int)lroundf(_userScale * 100.0f)];
-    [_scaleSlider.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+    [_scaleSlider.heightAnchor constraintGreaterThanOrEqualToConstant:36.0].active = YES;
     [_scaleSlider addTarget:self action:@selector(scaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Size" valueLabel:_scaleValueLabel slider:_scaleSlider]];
 
@@ -2125,7 +2125,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     hapticsRow.axis = UILayoutConstraintAxisHorizontal;
     hapticsRow.alignment = UIStackViewAlignmentCenter;
     hapticsRow.spacing = 8.0;
-    [hapticsRow.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+    [hapticsRow.heightAnchor constraintGreaterThanOrEqualToConstant:36.0].active = YES;
     [stack addArrangedSubview:hapticsRow];
 
     // Action buttons
@@ -2188,6 +2188,8 @@ static const CGFloat kDPadHitSlop = 8.0;
     ]];
 
     [view addSubview:backdrop];
+    [backdrop layoutIfNeeded];
+    [scrollView setContentOffset:CGPointZero animated:NO];
     _settingsBackdropView = backdrop;
     _settingsCardView = card;
     _menuButton.alpha = 1.0;
