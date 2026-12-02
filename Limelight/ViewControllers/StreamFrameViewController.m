@@ -115,6 +115,8 @@
     NSUInteger _resizeGeneration;  // Cancels a pending size check
     CGRect _pictureArea;     // Where the stream view goes: the screen less pictureInsets
     BOOL _watchingDeviceOrientation;
+    BOOL _oscOverlayPresented;
+    NSString *_lastOverlayText;
 #endif
     BOOL _leaving;           // On the way back to the browsing screens
     StreamView *_streamView;
@@ -753,6 +755,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [self updateGameControlsKey];
     [self refreshHostKeyMenus];
     [self updateScrollGestures];
+    [self layoutOverlays];
     if (@available(iOS 11.0, *)) {
         [self setNeedsUpdateOfHomeIndicatorAutoHidden];
     }
@@ -762,6 +765,20 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 #endif
     [self saveSettingsUpdatingTouchMode:nil onscreenControls:@(configuredLevel)];
+}
+
+- (void)onScreenControlsOverlayPresented:(BOOL)presented {
+    _oscOverlayPresented = presented;
+    if (presented) {
+        [_statsPanel hide];
+        [_hintView hide];
+    }
+    else {
+        if (_lastOverlayText != nil) {
+            [_statsPanel showWithText:_lastOverlayText warning:_statsUpdateTimer == nil];
+        }
+        [self layoutOverlays];
+    }
 }
 
 - (void)touchModeKeyPressed {
@@ -1443,8 +1460,22 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 - (void)layoutOverlays {
     CGRect area = [self overlayArea];
-    // Statistics sit in the leading corner; a connection warning is centered, as before
-    [_statsPanel placeIn:area centered:_statsUpdateTimer == nil];
+    // Statistics sit in the leading corner; a connection warning is centered, as before.
+    // When on-screen controls are active, keep the stats panel inside their safe rect.
+    CGRect statsArea = area;
+    BOOL statsCentered = (_statsUpdateTimer == nil);
+    if ([_streamView getCurrentOscState] != OnScreenControlsLevelOff) {
+        CGRect oscSafe = [_streamView onScreenControlsSafeOverlayRect];
+        if (!CGRectIsEmpty(oscSafe)) {
+            CGRect safeInView = [self.view convertRect:oscSafe fromView:_streamView];
+            CGRect intersection = CGRectIntersection(area, safeInView);
+            if (!CGRectIsNull(intersection) && !CGRectIsEmpty(intersection)) {
+                statsArea = intersection;
+                statsCentered = YES;
+            }
+        }
+    }
+    [_statsPanel placeIn:statsArea centered:statsCentered];
     [_hintView placeIn:area];
     [_resizeOverlay placeIn:area];
 }
@@ -1738,7 +1769,11 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 - (void)updateOverlayText:(NSString*)text {
 #if !TARGET_OS_TV
+    _lastOverlayText = [text copy];
     if (text != nil) {
+        if (_oscOverlayPresented) {
+            return;
+        }
         // Without the statistics timer, the only text here is a connection warning
         [_statsPanel showWithText:text warning:_statsUpdateTimer == nil];
         [self layoutOverlays];
