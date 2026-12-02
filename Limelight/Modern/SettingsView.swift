@@ -224,14 +224,11 @@ struct SettingsView: View {
                 }
             }
             .settingsPickerValue()
-            .disabled(model.touchscreen)
         } header: {
             Text("Controllers").id(SettingsSection.controllers)
                 .foregroundStyle(Color.settingsSecondaryText)
         } footer: {
-            SettingsFooter(model.touchscreen
-                 ? "On-screen controls aren't available when Touch mode is Touchscreen."
-                 : "Automatic shows the buttons a connected controller lacks, and hides them when a keyboard or mouse is connected.")
+            SettingsFooter("Automatic shows the buttons a connected controller lacks, and hides them when a keyboard or mouse is connected. On-screen controls work in either touch mode and can also be turned on or off during a stream from the host keys menu.")
         }
 
         Section {
