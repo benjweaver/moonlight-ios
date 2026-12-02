@@ -128,6 +128,7 @@
     dispatch_queue_t _shortcutQueue;
     UIImpactFeedbackGenerator *_hostKeyFeedback;
     UIButton *_touchModeKey;
+    UIButton *_gameControlsKey;
     UIButton *_rotationLockKey; // Keeps the stream on its side however the device is held
 #endif
 }
@@ -525,11 +526,80 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [self layoutOverlays];
 }
 
+- (NSString*)oscLevelDisplayName:(OnScreenControlsLevel)level {
+    switch (level) {
+        case OnScreenControlsLevelOff:
+            return @"Off";
+        case OnScreenControlsLevelAuto:
+            return @"Automatic";
+        case OnScreenControlsLevelSimple:
+            return @"Simple";
+        case OnScreenControlsLevelFull:
+        default:
+            return @"Full";
+    }
+}
+
 - (UIMenu*)hostKeysPlacementMenu {
     NSString* current = [AutoStreamSize hostKeysPlacement];
     __weak StreamFrameViewController* weakSelf = self;
 
-    // The touch modes come first, so switching is in reach even when the Touch Mode key isn't
+    OnScreenControlsLevel effectiveLevel = [_streamView getCurrentOscState];
+    OnScreenControlsLevel configuredLevel = [_streamView getConfiguredOscLevel];
+    BOOL oscActive = effectiveLevel != OnScreenControlsLevelOff;
+    UIAction* toggleOsc = [UIAction actionWithTitle:(oscActive ? @"Hide Game Controls" : @"Show Game Controls")
+                                              image:[UIImage systemImageNamed:(oscActive ? @"gamecontroller.fill" : @"gamecontroller")]
+                                         identifier:nil
+                                            handler:^(UIAction* chosen) {
+        [weakSelf gameControlsKeyPressed];
+    }];
+
+    NSArray<NSNumber*>* oscLevels = @[
+        @(OnScreenControlsLevelOff),
+        @(OnScreenControlsLevelAuto),
+        @(OnScreenControlsLevelSimple),
+        @(OnScreenControlsLevelFull),
+    ];
+    NSMutableArray<UIAction*>* oscLevelActions = [NSMutableArray arrayWithCapacity:oscLevels.count];
+    for (NSNumber* levelNumber in oscLevels) {
+        OnScreenControlsLevel level = (OnScreenControlsLevel)levelNumber.integerValue;
+        UIAction* action = [UIAction actionWithTitle:[self oscLevelDisplayName:level]
+                                               image:nil
+                                          identifier:nil
+                                             handler:^(UIAction* chosen) {
+            [weakSelf setOnScreenControlsLevel:level];
+        }];
+        action.state = (level == configuredLevel) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [oscLevelActions addObject:action];
+    }
+    UIMenu* oscLevelsMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                          options:UIMenuOptionsDisplayInline children:oscLevelActions];
+
+    UIAction* customizeOsc = [UIAction actionWithTitle:@"Customize…"
+                                                 image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                                            identifier:nil
+                                               handler:^(UIAction* chosen) {
+        [weakSelf showOnScreenControlsCustomizer];
+    }];
+    UIAction* editOscLayout = [UIAction actionWithTitle:@"Edit Layout"
+                                                  image:[UIImage systemImageNamed:@"arrow.up.and.down.and.arrow.left.and.right"]
+                                             identifier:nil
+                                                handler:^(UIAction* chosen) {
+        [weakSelf enterOnScreenControlsEditMode];
+    }];
+    UIMenu* oscActionsMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                           options:UIMenuOptionsDisplayInline children:@[customizeOsc, editOscLayout]];
+
+    UIMenu* gameControlsSubmenu = [UIMenu menuWithTitle:@"Game Controls"
+                                                  image:[UIImage systemImageNamed:(oscActive ? @"gamecontroller.fill" : @"gamecontroller")]
+                                             identifier:nil
+                                                options:0
+                                               children:@[oscLevelsMenu, oscActionsMenu]];
+    gameControlsSubmenu.subtitle = [self oscLevelDisplayName:configuredLevel];
+    UIMenu* gameSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                        options:UIMenuOptionsDisplayInline children:@[toggleOsc, gameControlsSubmenu]];
+
+    // Touch mode stays top-level so switching is 1 tap even when the Touch Mode key isn't shown
     BOOL absolute = [_streamView isAbsoluteTouchMode];
     UIAction* touchscreen = [UIAction actionWithTitle:@"Touchscreen" image:[UIImage systemImageNamed:TOUCHSCREEN_SYMBOL]
                                            identifier:nil handler:^(UIAction* chosen) {
@@ -550,27 +620,38 @@ static NSInteger HostKeysFitting(CGFloat length) {
         @[HOST_KEYS_BOTTOM, @"Bar Along the Bottom", @"rectangle.bottomthird.inset.filled"],
         @[HOST_KEYS_SIDE, @"Bar Down the Side", @"rectangle.righthalf.inset.filled"],
     ];
+    NSString* currentPlacementTitle = @"In the Black Bars";
     for (NSArray<NSString*>* option in options) {
+        BOOL selected = [option[0] isEqualToString:current];
+        if (selected) {
+            currentPlacementTitle = option[1];
+        }
         UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
                                              handler:^(UIAction* chosen) {
             [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:StreamPreferenceKeys.hostKeysPlacement];
             [weakSelf hostKeysPlacementChanged];
         }];
-        action.state = [option[0] isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        action.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
         [choices addObject:action];
     }
+    UIMenu* hostKeysSubmenu = [UIMenu menuWithTitle:@"Host Keys"
+                                              image:[UIImage systemImageNamed:@"keyboard"]
+                                         identifier:nil
+                                            options:0
+                                           children:choices];
+    hostKeysSubmenu.subtitle = currentPlacementTitle;
     UIMenu* placements = [UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                       options:UIMenuOptionsDisplayInline children:choices];
+                                       options:UIMenuOptionsDisplayInline children:@[hostKeysSubmenu]];
 
     // For games: every key goes, and a four-finger tap brings them back
-    UIAction* hide = [UIAction actionWithTitle:@"Hide Keys" image:[UIImage systemImageNamed:@"eye.slash"]
+    UIAction* hide = [UIAction actionWithTitle:@"Hide Host Keys" image:[UIImage systemImageNamed:@"eye.slash"]
                                     identifier:nil handler:^(UIAction* chosen) {
         [weakSelf setHostKeysHidden:YES];
     }];
     hide.subtitle = @"Tap with four fingers to show them";
     UIMenu* hiding = [UIMenu menuWithTitle:@"" image:nil identifier:nil
                                    options:UIMenuOptionsDisplayInline children:@[hide]];
-    return [UIMenu menuWithTitle:@"Host Keys" children:@[modes, placements, hiding]];
+    return [UIMenu menuWithTitle:@"" children:@[gameSection, modes, placements, hiding]];
 }
 
 - (void)refreshHostKeyMenus {
@@ -648,6 +729,41 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [self setHostKeysHidden:[self hostKeysShown]];
 }
 
+- (void)gameControlsKeyPressed {
+    [_streamView toggleOnScreenControls];
+}
+
+- (void)setOnScreenControlsLevel:(OnScreenControlsLevel)level {
+    [_streamView setOnScreenControlsLevel:level];
+}
+
+- (void)showOnScreenControlsCustomizer {
+    [_streamView showOnScreenControlsCustomizer];
+}
+
+- (void)enterOnScreenControlsEditMode {
+    if ([_streamView getCurrentOscState] == OnScreenControlsLevelOff) {
+        [_streamView toggleOnScreenControls];
+    }
+    [_streamView enterOnScreenControlsEditMode];
+}
+
+- (void)onScreenControlsDidChange:(OnScreenControlsLevel)configuredLevel effectiveLevel:(OnScreenControlsLevel)effectiveLevel {
+    _settings.onscreenControls = @(configuredLevel);
+    [self updateGameControlsKey];
+    [self refreshHostKeyMenus];
+    [self updateScrollGestures];
+    if (@available(iOS 11.0, *)) {
+        [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+    }
+#if DEBUG
+    if (self.previewState != nil) {
+        return;  // The preview leaves the saved settings alone
+    }
+#endif
+    [self saveSettingsUpdatingTouchMode:nil onscreenControls:@(configuredLevel)];
+}
+
 - (void)touchModeKeyPressed {
     [self setAbsoluteTouchMode:![_streamView isAbsoluteTouchMode]];
 }
@@ -671,19 +787,24 @@ static NSInteger HostKeysFitting(CGFloat length) {
         return;  // The preview leaves the saved settings alone
     }
 #endif
-    [self saveTouchMode:absolute];
+    [self saveSettingsUpdatingTouchMode:@(absolute) onscreenControls:nil];
 }
 
-// Writes the stored settings back unchanged except for the touch mode
-- (void)saveTouchMode:(BOOL)absolute {
+// Writes the stored settings back unchanged except for the fields explicitly provided
+- (void)saveSettingsUpdatingTouchMode:(nullable NSNumber*)absolute onscreenControls:(nullable NSNumber*)oscLevel {
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* saved = [dataMan getSettings];
+    NSInteger nextOsc = oscLevel != nil ? [oscLevel integerValue] : [saved.onscreenControls integerValue];
+    BOOL nextAbsolute = absolute != nil ? [absolute boolValue] : saved.absoluteTouchMode;
+    if (nextOsc == [saved.onscreenControls integerValue] && nextAbsolute == saved.absoluteTouchMode) {
+        return;
+    }
     [dataMan saveSettingsWithBitrate:[saved.bitrate integerValue]
                            framerate:[saved.framerate integerValue]
                               height:[saved.height integerValue]
                                width:[saved.width integerValue]
                          audioConfig:[saved.audioConfig integerValue]
-                    onscreenControls:[saved.onscreenControls integerValue]
+                    onscreenControls:nextOsc
                        optimizeGames:saved.optimizeGames
                      multiController:saved.multiController
                      swapABXYButtons:saved.swapABXYButtons
@@ -692,20 +813,21 @@ static NSInteger HostKeysFitting(CGFloat length) {
                       useFramePacing:saved.useFramePacing
                            enableHdr:saved.enableHdr
                       btMouseSupport:saved.btMouseSupport
-                   absoluteTouchMode:absolute
+                   absoluteTouchMode:nextAbsolute
                         statsOverlay:saved.statsOverlay
                          pencilAsPen:saved.pencilAsPen
                        swipeGestures:saved.swipeGestures];
 }
 
 // Zooming and panning the picture (absolute mode only) take their own touches, so they're off
-// whenever touches go to the host natively, and in Touchpad mode, where every finger moves the
-// pointer
+// whenever touches go to the host natively, in Touchpad mode, or while on-screen controls are active
 - (void)updateScrollGestures {
     if (_scrollView == nil) {
         return;
     }
-    BOOL allow = [_streamView isAbsoluteTouchMode] && ![_streamView isNativeTouchActive];
+    BOOL allow = [_streamView isAbsoluteTouchMode]
+        && ![_streamView isNativeTouchActive]
+        && [_streamView getCurrentOscState] == OnScreenControlsLevelOff;
     _scrollView.panGestureRecognizer.enabled = allow;
     _scrollView.pinchGestureRecognizer.enabled = allow;
     _scrollView.delaysContentTouches = allow;
@@ -725,6 +847,28 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _touchModeKey.configuration = config;
     _touchModeKey.accessibilityValue = absolute ? @"Touchscreen" : @"Touchpad";
     _touchModeKey.largeContentImage = config.image;
+}
+
+- (void)updateGameControlsKey {
+    if (_gameControlsKey == nil) {
+        return;
+    }
+    OnScreenControlsLevel effective = [_streamView getCurrentOscState];
+    BOOL active = effective != OnScreenControlsLevelOff;
+    UIButtonConfiguration* config = _gameControlsKey.configuration;
+    config.image = [UIImage systemImageNamed:(active ? @"gamecontroller.fill" : @"gamecontroller")
+                           withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
+    _gameControlsKey.configuration = config;
+    if (!active) {
+        _gameControlsKey.accessibilityValue = @"Off";
+    }
+    else {
+        OnScreenControlsLevel configured = [_streamView getConfiguredOscLevel];
+        _gameControlsKey.accessibilityValue = configured == OnScreenControlsLevelOff
+            ? @"Full"
+            : [self oscLevelDisplayName:configured];
+    }
+    _gameControlsKey.largeContentImage = config.image;
 }
 
 - (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers side:(int)side {
@@ -787,6 +931,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
     UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed) side:HOST_KEY_LEFT];
     _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed) side:HOST_KEY_LEFT];
     [self updateTouchModeKey];
+    _gameControlsKey = [self hostKeyWithSymbol:@"gamecontroller" label:@"Game Controls" action:@selector(gameControlsKeyPressed) side:HOST_KEY_LEFT];
+    _gameControlsKey.accessibilityHint = @"Toggles on-screen game controls. Touch and hold for options.";
+    [self updateGameControlsKey];
     NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
     NSArray<NSNumber*>* shiftCommand = @[@(VK_LWIN), @(VK_LSHIFT)];
     NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
@@ -805,6 +952,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
             // Command-Tab: a tap goes back to the app used before
             [self hostKeyWithSymbol:@"rectangle.stack" label:@"App Switcher" key:VK_TAB modifiers:command side:HOST_KEY_RIGHT],
             _touchModeKey,
+            _gameControlsKey,
             // Editing keys: Escape, Undo, Copy, Paste
             escape,
             [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command side:HOST_KEY_RIGHT],
@@ -835,6 +983,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
             [self hostKeyWithSymbol:@"rectangle.stack" label:@"Switch Apps" key:VK_TAB modifiers:@[@(VK_LMENU)] side:HOST_KEY_RIGHT],
             [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command side:HOST_KEY_RIGHT],
             _touchModeKey,
+            _gameControlsKey,
             // Editing keys: Escape, Undo, Copy, Paste
             escape,
             [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control side:HOST_KEY_RIGHT],
@@ -1067,17 +1216,26 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 - (void)layoutHostKeys {
     if (_hostKeys == nil) {
+        [_streamView setHostKeysVisible:NO];
         [self layoutOnScreenControlsArea];
         return;
     }
+    BOOL anyKeyVisible = NO;
     if ([self hostKeysShown]) {
         [self placeShownHostKeys];
+        for (UIButton* key in _hostKeys) {
+            if (!key.hidden) {
+                anyKeyVisible = YES;
+                break;
+            }
+        }
     }
     else {
         for (UIButton* key in _hostKeys) {
             key.hidden = YES;
         }
     }
+    [_streamView setHostKeysVisible:anyKeyVisible];
     [self layoutOnScreenControlsArea];
 }
 
@@ -2330,8 +2488,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
 //   -MLStreamPreviewCycles <n>           leave 4 s in and come back, n times
 //   -MLStreamPreviewKeysHidden YES|NO    hide or show the host keys first (saved, as the menu does)
 //   -MLStreamPreviewPlacement bars|bottom|side   choose where the keys go first (saved)
+//   -MLStreamPreviewOSC full|simple|settings|off   show on-screen game controls or their customizer
 //   -MLStreamPreviewFourFinger YES       act on a four-finger tap 3 s in and again 8 s in
-// The preview never saves a touch mode.
+// The preview never saves a touch mode or on-screen controls level.
 + (void)load {
     __block id observer = [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification* note) {
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
@@ -2438,9 +2597,30 @@ static NSInteger HostKeysFitting(CGFloat length) {
     // renderer makes its own (at the stream view's size at that moment), with the host keys
     // where they'd be. Only the stream screen's own layout resizes it afterward.
     [self addPreviewVideoLayer];
+    NSString* previewOSC = [defaults stringForKey:@"MLStreamPreviewOSC"];
+    if (previewOSC.length > 0) {
+        [_streamView showOnScreenControls];
+        if ([previewOSC isEqualToString:@"off"]) {
+            [_streamView setOnScreenControlsLevel:OnScreenControlsLevelOff];
+        }
+        else if ([previewOSC isEqualToString:@"simple"]) {
+            [_streamView setOnScreenControlsLevel:OnScreenControlsLevelSimple];
+        }
+        else if ([previewOSC isEqualToString:@"full"] || [previewOSC isEqualToString:@"settings"]) {
+            [_streamView setOnScreenControlsLevel:OnScreenControlsLevelFull];
+        }
+    }
     [self updateScrollGestures];
     [self addHostKeys];
     [self videoContentShown];
+    [self.view setNeedsLayout];
+
+    if ([previewOSC isEqualToString:@"settings"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.view layoutIfNeeded];
+            [self->_streamView showOnScreenControlsCustomizer];
+        });
+    }
 
     if ([state isEqualToString:@"switch"]) {
         // Switch modes partway in, as the Touch Mode key does
