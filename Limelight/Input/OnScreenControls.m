@@ -1829,6 +1829,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 
 - (void)teardownOverlays {
 #if !TARGET_OS_TV
+    BOOL wasOverlayPresented = (_settingsBackdropView != nil || _editOverlayView != nil);
     if (_contentSizeObserver != nil) {
         [[NSNotificationCenter defaultCenter] removeObserver:_contentSizeObserver];
         _contentSizeObserver = nil;
@@ -1851,8 +1852,20 @@ static const CGFloat kDPadHitSlop = 8.0;
 
     [_menuButton removeFromSuperview];
     _menuButton = nil;
+    if (wasOverlayPresented) {
+        [self notifyOverlayPresented:NO];
+    }
 #endif
 }
+
+#if !TARGET_OS_TV
+- (void)notifyOverlayPresented:(BOOL)presented {
+    id<OnScreenControlsDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(onScreenControlsOverlayPresented:)]) {
+        [delegate onScreenControlsOverlayPresented:presented];
+    }
+}
+#endif
 
 - (void)updateMenuButtonVisibility {
 #if !TARGET_OS_TV
@@ -1882,6 +1895,7 @@ static const CGFloat kDPadHitSlop = 8.0;
         btn.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
         btn.layer.cornerRadius = 22.0;
         btn.layer.cornerCurve = kCACornerCurveContinuous;
+        btn.layer.zPosition = 1500.0;
         btn.clipsToBounds = YES;
         btn.accessibilityLabel = @"Game controls settings";
         btn.accessibilityHint = @"Opens opacity, size, haptics, and layout options";
@@ -1996,6 +2010,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
     backdrop.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     backdrop.accessibilityViewIsModal = YES;
+    backdrop.layer.zPosition = 2000.0;
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(settingsBackdropTapped:)];
     tap.delegate = self;
@@ -2174,6 +2189,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _settingsBackdropView = backdrop;
     _settingsCardView = card;
     _menuButton.alpha = 1.0;
+    [self notifyOverlayPresented:YES];
 }
 
 - (UILabel *)makeMonospacedReadoutLabel {
@@ -2252,6 +2268,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 }
 
 - (void)dismissSettingsCard {
+    BOOL wasPresented = (_settingsBackdropView != nil);
     if (_contentSizeObserver != nil) {
         [[NSNotificationCenter defaultCenter] removeObserver:_contentSizeObserver];
         _contentSizeObserver = nil;
@@ -2268,6 +2285,9 @@ static const CGFloat kDPadHitSlop = 8.0;
     _hapticsSwitch = nil;
     _settingsActionRow = nil;
     _menuButton.alpha = 0.88;
+    if (wasPresented) {
+        [self notifyOverlayPresented:NO];
+    }
 }
 
 - (void)opacitySliderChanged:(UISlider *)sender {
@@ -2350,6 +2370,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.20];
     overlay.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     overlay.accessibilityViewIsModal = YES;
+    overlay.layer.zPosition = 2000.0;
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditPan:)];
     [overlay addGestureRecognizer:pan];
@@ -2402,6 +2423,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     [view addSubview:overlay];
     _editOverlayView = overlay;
     [self refreshEditOutlines];
+    [self notifyOverlayPresented:YES];
 }
 
 - (void)refreshEditOutlines {
@@ -2501,10 +2523,64 @@ static const CGFloat kDPadHitSlop = 8.0;
 }
 
 - (void)exitEditMode {
+    BOOL wasPresented = (_editOverlayView != nil);
     [_editOverlayView removeFromSuperview];
     _editOverlayView = nil;
     [_editOutlineLayers removeAllObjects];
     _draggingGroup = OSCGroupCount;
+    if (wasPresented) {
+        [self notifyOverlayPresented:NO];
+    }
+}
+
+- (CGRect)safeStatsOverlayRect {
+    if (_level == OnScreenControlsLevelOff || _view == nil) {
+        return CGRectZero;
+    }
+
+    CGRect base = !CGRectIsEmpty(_clampedArea) ? _clampedArea : _view.bounds;
+    CGFloat top = CGRectGetMinY(base);
+    CGFloat left = CGRectGetMinX(base);
+    CGFloat right = CGRectGetMaxX(base);
+    CGFloat bottom = CGRectGetMaxY(base);
+
+    if (_groupVisible[OSCGroupCenterBar]) {
+        top = MAX(top, CGRectGetMaxY(_groupFrames[OSCGroupCenterBar]) + 8.0);
+    }
+    if (_menuButton != nil && _menuButton.superview == _view) {
+        top = MAX(top, CGRectGetMaxY(_menuButton.frame) + 8.0);
+    }
+
+    if (_groupVisible[OSCGroupL1] && CGRectGetMaxY(_groupFrames[OSCGroupL1]) > top) {
+        left = MAX(left, CGRectGetMaxX(_groupFrames[OSCGroupL1]) + 8.0);
+    }
+    if (_groupVisible[OSCGroupL2] && CGRectGetMaxY(_groupFrames[OSCGroupL2]) > top) {
+        left = MAX(left, CGRectGetMaxX(_groupFrames[OSCGroupL2]) + 8.0);
+    }
+
+    if (_groupVisible[OSCGroupR1] && CGRectGetMaxY(_groupFrames[OSCGroupR1]) > top) {
+        right = MIN(right, CGRectGetMinX(_groupFrames[OSCGroupR1]) - 8.0);
+    }
+    if (_groupVisible[OSCGroupR2] && CGRectGetMaxY(_groupFrames[OSCGroupR2]) > top) {
+        right = MIN(right, CGRectGetMinX(_groupFrames[OSCGroupR2]) - 8.0);
+    }
+
+    CGFloat minBottomControlY = bottom;
+    OSCGroupID bottomGroups[] = {OSCGroupLeftStick, OSCGroupRightStick, OSCGroupDPad, OSCGroupABXY};
+    for (size_t i = 0; i < sizeof(bottomGroups) / sizeof(bottomGroups[0]); i++) {
+        OSCGroupID g = bottomGroups[i];
+        if (_groupVisible[g]) {
+            minBottomControlY = MIN(minBottomControlY, CGRectGetMinY(_groupFrames[g]));
+        }
+    }
+    if (minBottomControlY - 8.0 - top >= 60.0) {
+        bottom = MIN(bottom, minBottomControlY - 8.0);
+    }
+
+    if (right <= left || bottom <= top) {
+        return CGRectZero;
+    }
+    return CGRectMake(left, top, right - left, bottom - top);
 }
 
 #endif

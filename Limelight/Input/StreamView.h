@@ -21,6 +21,7 @@
 - (void) fourFingerTapRecognized;
 - (void) onScreenControlsDidChange:(OnScreenControlsLevel)configuredLevel
                     effectiveLevel:(OnScreenControlsLevel)effectiveLevel;
+- (void) onScreenControlsOverlayPresented:(BOOL)presented;
 
 @end
 
@@ -54,6 +55,7 @@
 - (void) showOnScreenControlsCustomizer;
 - (void) enterOnScreenControlsEditMode;
 - (void) setHostKeysVisible:(BOOL)visible;
+- (CGRect) onScreenControlsSafeOverlayRect;
 // Touchscreen (absolute) or Touchpad (relative), which can change while streaming
 - (BOOL) isAbsoluteTouchMode;
 - (void) setAbsoluteTouchMode:(BOOL)absolute;

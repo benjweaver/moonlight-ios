@@ -279,10 +279,20 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     [onScreenControls setHostKeysVisible:visible];
 }
 
+- (CGRect) onScreenControlsSafeOverlayRect {
+    return onScreenControls != nil ? [onScreenControls safeStatsOverlayRect] : CGRectZero;
+}
+
 - (void) onScreenControlsDidChangeConfiguredLevel:(OnScreenControlsLevel)configuredLevel
                                    effectiveLevel:(OnScreenControlsLevel)effectiveLevel {
     if ([interactionDelegate respondsToSelector:@selector(onScreenControlsDidChange:effectiveLevel:)]) {
         [interactionDelegate onScreenControlsDidChange:configuredLevel effectiveLevel:effectiveLevel];
+    }
+}
+
+- (void) onScreenControlsOverlayPresented:(BOOL)presented {
+    if ([interactionDelegate respondsToSelector:@selector(onScreenControlsOverlayPresented:)]) {
+        [interactionDelegate onScreenControlsOverlayPresented:presented];
     }
 }
 #endif

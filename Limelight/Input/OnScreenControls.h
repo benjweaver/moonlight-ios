@@ -28,6 +28,7 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 @optional
 - (void) onScreenControlsDidChangeConfiguredLevel:(OnScreenControlsLevel)configuredLevel
                                    effectiveLevel:(OnScreenControlsLevel)effectiveLevel;
+- (void) onScreenControlsOverlayPresented:(BOOL)presented;
 @end
 
 @interface OnScreenControls : NSObject
@@ -57,6 +58,7 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
 - (void) presentSettingsCard;
 - (void) dismissSettingsCard;
 - (void) enterEditMode;
+- (CGRect) safeStatsOverlayRect;
 #endif
 
 @end
