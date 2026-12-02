@@ -1904,6 +1904,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     }
 
     _menuButton.alpha = (_settingsBackdropView != nil) ? 1.0 : 0.88;
+    _menuButton.hidden = (_settingsBackdropView != nil);
 
     if (_menuButton.superview != view) {
         [view addSubview:_menuButton];
@@ -2030,6 +2031,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 
     UIScrollView *scrollView = [[UIScrollView alloc] init];
     scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     scrollView.alwaysBounceVertical = NO;
     scrollView.showsVerticalScrollIndicator = YES;
     [card.contentView addSubview:scrollView];
@@ -2037,7 +2039,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12.0;
+    stack.spacing = 8.0;
     [scrollView addSubview:stack];
 
     // Title
@@ -2073,7 +2075,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     UISegmentedControl *modeControl = [[UISegmentedControl alloc] initWithFrame:CGRectZero actions:@[offAction, autoAction, simpleAction, fullAction]];
     modeControl.apportionsSegmentWidthsByContent = YES;
     modeControl.accessibilityLabel = @"On-screen controls mode";
-    [modeControl.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+    [modeControl.heightAnchor constraintGreaterThanOrEqualToConstant:40.0].active = YES;
     [stack addArrangedSubview:modeControl];
     _modeSegmentedControl = modeControl;
     [self syncSettingsCardModeSelection];
@@ -2178,8 +2180,8 @@ static const CGFloat kDPadHitSlop = 8.0;
         [scrollView.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor],
         [scrollView.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor],
 
-        [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:16.0],
-        [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-16.0],
+        [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:12.0],
+        [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-12.0],
         [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:16.0],
         [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-16.0],
         [stack.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor constant:-32.0],
@@ -2189,6 +2191,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _settingsBackdropView = backdrop;
     _settingsCardView = card;
     _menuButton.alpha = 1.0;
+    _menuButton.hidden = YES;
     [self notifyOverlayPresented:YES];
 }
 
@@ -2221,7 +2224,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 
     UIStackView *container = [[UIStackView alloc] initWithArrangedSubviews:@[header, slider]];
     container.axis = UILayoutConstraintAxisVertical;
-    container.spacing = 4.0;
+    container.spacing = 2.0;
     return container;
 }
 
@@ -2285,6 +2288,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _hapticsSwitch = nil;
     _settingsActionRow = nil;
     _menuButton.alpha = 0.88;
+    _menuButton.hidden = NO;
     if (wasPresented) {
         [self notifyOverlayPresented:NO];
     }
