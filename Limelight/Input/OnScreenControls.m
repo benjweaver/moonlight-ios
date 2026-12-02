@@ -59,6 +59,11 @@ static const CGFloat kDPadHitSlop = 8.0;
 @implementation OSCButtonLayer
 @end
 
+#if !TARGET_OS_TV
+@interface OnScreenControls () <UIGestureRecognizerDelegate>
+@end
+#endif
+
 @implementation OnScreenControls {
     CALayer *_containerLayer;
 
@@ -121,8 +126,12 @@ static const CGFloat kDPadHitSlop = 8.0;
     BOOL _iPad;
     __weak UIView *_view;
     OnScreenControlsLevel _level;
+    OnScreenControlsLevel _configuredLevel;
+    OnScreenControlsLevel _lastActiveLevel;
     BOOL _visible;
-    BOOL _userHidden;
+    BOOL _hostKeysVisible;
+    BOOL _suppressDelegateNotifications;
+    BOOL _inSetConfiguredLevel;
 
     ControllerSupport *_controllerSupport;
     Controller *_controller;
@@ -156,6 +165,8 @@ static const CGFloat kDPadHitSlop = 8.0;
 
     UIButton *_menuButton;
     UIView *_settingsBackdropView;
+    UITapGestureRecognizer *_settingsBackdropTapGesture;
+    id _contentSizeObserver;
     UIVisualEffectView *_settingsCardView;
     UISegmentedControl *_modeSegmentedControl;
     UISlider *_opacitySlider;
@@ -163,6 +174,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     UISlider *_scaleSlider;
     UILabel *_scaleValueLabel;
     UISwitch *_hapticsSwitch;
+    UIStackView *_settingsActionRow;
 
     UIView *_editOverlayView;
     NSMutableArray<CAShapeLayer *> *_editOutlineLayers;
@@ -182,6 +194,9 @@ static const CGFloat kDPadHitSlop = 8.0;
         _deadTouches = [[NSMutableSet alloc] init];
         _swapABXY = streamConfig.swapABXYButtons;
         _iPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
+        _configuredLevel = OnScreenControlsLevelOff;
+        _lastActiveLevel = OnScreenControlsLevelFull;
+        _level = OnScreenControlsLevelOff;
 
         [self loadPreferences];
 
@@ -483,25 +498,133 @@ static const CGFloat kDPadHitSlop = 8.0;
 
 #pragma mark - Visibility & Level Management
 
+- (void)notifyDelegate {
+    if (_suppressDelegateNotifications) {
+        return;
+    }
+    id<OnScreenControlsDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(onScreenControlsDidChangeConfiguredLevel:effectiveLevel:)]) {
+        [delegate onScreenControlsDidChangeConfiguredLevel:_configuredLevel effectiveLevel:_level];
+    }
+}
+
+- (OnScreenControlsLevel)normalizedConfiguredLevel:(OnScreenControlsLevel)level {
+    switch (level) {
+        case OnScreenControlsLevelOff:
+        case OnScreenControlsLevelAuto:
+        case OnScreenControlsLevelSimple:
+        case OnScreenControlsLevelFull:
+            return level;
+        case OnScreenControlsLevelAutoGCGamepad:
+        case OnScreenControlsLevelAutoGCExtendedGamepad:
+        case OnScreenControlsLevelAutoGCExtendedGamepadWithStickButtons:
+            return OnScreenControlsLevelAuto;
+        default:
+            return OnScreenControlsLevelFull;
+    }
+}
+
+- (void)initializeWithConfiguredLevel:(OnScreenControlsLevel)configuredLevel {
+    _suppressDelegateNotifications = YES;
+    [self setConfiguredLevel:configuredLevel];
+    _suppressDelegateNotifications = NO;
+}
+
+- (void)setConfiguredLevel:(OnScreenControlsLevel)configuredLevel {
+    configuredLevel = [self normalizedConfiguredLevel:configuredLevel];
+    OnScreenControlsLevel oldConfigured = _configuredLevel;
+    OnScreenControlsLevel oldEffective = _level;
+
+    if (configuredLevel == OnScreenControlsLevelOff && _configuredLevel != OnScreenControlsLevelOff) {
+        _lastActiveLevel = _configuredLevel;
+    }
+    _configuredLevel = configuredLevel;
+    if (configuredLevel != OnScreenControlsLevelOff) {
+        _lastActiveLevel = configuredLevel;
+    }
+
+    _inSetConfiguredLevel = YES;
+    if (configuredLevel == OnScreenControlsLevelAuto) {
+        [_controllerSupport initAutoOnScreenControlMode:self];
+    } else {
+        [_controllerSupport disableAutoOnScreenControlMode];
+        [self setLevel:configuredLevel];
+    }
+    _inSetConfiguredLevel = NO;
+
+#if !TARGET_OS_TV
+    [self syncSettingsCardModeSelection];
+    [self updateMenuButtonVisibility];
+#endif
+
+    if (oldConfigured != _configuredLevel || oldEffective != _level) {
+        [self notifyDelegate];
+    }
+}
+
+- (OnScreenControlsLevel)getConfiguredLevel {
+    return _configuredLevel;
+}
+
+- (void)toggleVisibility {
+    if (_level != OnScreenControlsLevelOff) {
+        if (_configuredLevel != OnScreenControlsLevelOff) {
+            _lastActiveLevel = _configuredLevel;
+        }
+        [self setConfiguredLevel:OnScreenControlsLevelOff];
+        return;
+    }
+
+    OnScreenControlsLevel target = (_lastActiveLevel != OnScreenControlsLevelOff)
+        ? _lastActiveLevel
+        : OnScreenControlsLevelFull;
+    if (_configuredLevel == OnScreenControlsLevelAuto) {
+        // Auto resolved to Off (keyboard/mouse/gamepad connected); force Full so controls visibly appear.
+        target = OnScreenControlsLevelFull;
+    }
+
+    OnScreenControlsLevel oldConfigured = _configuredLevel;
+    OnScreenControlsLevel oldEffective = _level;
+    BOOL prevSuppress = _suppressDelegateNotifications;
+    _suppressDelegateNotifications = YES;
+    [self setConfiguredLevel:target];
+    if (_level == OnScreenControlsLevelOff) {
+        [self setConfiguredLevel:OnScreenControlsLevelFull];
+    }
+    _suppressDelegateNotifications = prevSuppress;
+
+    if (oldConfigured != _configuredLevel || oldEffective != _level) {
+        [self notifyDelegate];
+    }
+}
+
 - (void)show {
     _visible = YES;
     [self updateControls];
 }
 
 - (void)setLevel:(OnScreenControlsLevel)level {
-    if (_level != level) {
+    OnScreenControlsLevel previousLevel = _level;
+    [_controllerSupport setOscEnabled:(level != OnScreenControlsLevelOff)];
+    if (previousLevel != level) {
         [self resetAllInputs];
     }
     _level = level;
     if (_visible) {
         [self updateControls];
     }
+#if !TARGET_OS_TV
+    [self syncSettingsCardModeSelection];
+    if (_level == OnScreenControlsLevelOff) {
+        [self exitEditMode];
+    }
+#endif
+    if (!_inSetConfiguredLevel && previousLevel != level) {
+        [self notifyDelegate];
+    }
 }
 
 - (OnScreenControlsLevel)getLevel {
-    if (_userHidden) {
-        return OnScreenControlsLevelOff;
-    }
     return _level;
 }
 
@@ -529,7 +652,7 @@ static const CGFloat kDPadHitSlop = 8.0;
         [view.layer addSublayer:_containerLayer];
     }
 
-    OnScreenControlsLevel effectiveLevel = _userHidden ? OnScreenControlsLevelOff : _level;
+    OnScreenControlsLevel effectiveLevel = _level;
 
     BOOL showButtons = NO;
     BOOL showBumpers = NO;
@@ -1064,7 +1187,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 }
 
 - (BOOL)isL3ToggleMode {
-    return (!_userHidden && _level == OnScreenControlsLevelAutoGCExtendedGamepad);
+    return (_level == OnScreenControlsLevelAutoGCExtendedGamepad);
 }
 
 - (BOOL)isL3ActiveStyle {
@@ -1706,9 +1829,21 @@ static const CGFloat kDPadHitSlop = 8.0;
 
 - (void)teardownOverlays {
 #if !TARGET_OS_TV
+    if (_contentSizeObserver != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_contentSizeObserver];
+        _contentSizeObserver = nil;
+    }
     [_settingsBackdropView removeFromSuperview];
     _settingsBackdropView = nil;
+    _settingsBackdropTapGesture = nil;
     _settingsCardView = nil;
+    _modeSegmentedControl = nil;
+    _opacitySlider = nil;
+    _opacityValueLabel = nil;
+    _scaleSlider = nil;
+    _scaleValueLabel = nil;
+    _hapticsSwitch = nil;
+    _settingsActionRow = nil;
 
     [_editOverlayView removeFromSuperview];
     _editOverlayView = nil;
@@ -1726,28 +1861,35 @@ static const CGFloat kDPadHitSlop = 8.0;
         return;
     }
 
-    BOOL shouldShowMenu = _visible && (_level != OnScreenControlsLevelOff);
+    BOOL shouldShowMenu = _visible && (_level != OnScreenControlsLevelOff || !_hostKeysVisible);
     if (!shouldShowMenu) {
         [_menuButton removeFromSuperview];
-        [self dismissSettingsCard];
-        [self exitEditMode];
         return;
     }
 
     if (_menuButton == nil) {
-        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
-        UIImage *gear = [UIImage systemImageNamed:@"gearshape.fill" withConfiguration:cfg];
-        [btn setImage:gear forState:UIControlStateNormal];
-        btn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
-        btn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.48];
-        btn.layer.cornerRadius = 15.0;
-        btn.layer.borderWidth = 1.25;
-        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
-        btn.alpha = 0.42;
+        UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleBody
+                                                                                              scale:UIImageSymbolScaleMedium];
+        config.image = [UIImage systemImageNamed:@"gearshape.fill" withConfiguration:symCfg];
+        config.baseForegroundColor = UIColor.labelColor;
+        config.background.visualEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark];
+        config.background.cornerRadius = 22.0;
+        config.background.strokeColor = [UIColor.labelColor colorWithAlphaComponent:0.25];
+        config.background.strokeWidth = 1.0;
+
+        UIButton *btn = [UIButton buttonWithConfiguration:config primaryAction:nil];
+        btn.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        btn.layer.cornerRadius = 22.0;
+        btn.layer.cornerCurve = kCACornerCurveContinuous;
+        btn.clipsToBounds = YES;
+        btn.accessibilityLabel = @"Game controls settings";
+        btn.accessibilityHint = @"Opens opacity, size, haptics, and layout options";
         [btn addTarget:self action:@selector(menuButtonTapped) forControlEvents:UIControlEventTouchUpInside];
         _menuButton = btn;
     }
+
+    _menuButton.alpha = (_settingsBackdropView != nil) ? 1.0 : 0.88;
 
     if (_menuButton.superview != view) {
         [view addSubview:_menuButton];
@@ -1757,6 +1899,14 @@ static const CGFloat kDPadHitSlop = 8.0;
 }
 
 #if !TARGET_OS_TV
+
+- (void)setHostKeysVisible:(BOOL)visible {
+    if (_hostKeysVisible == visible) {
+        return;
+    }
+    _hostKeysVisible = visible;
+    [self updateMenuButtonVisibility];
+}
 
 - (void)layoutMenuButton {
     UIView *view = _view;
@@ -1768,7 +1918,7 @@ static const CGFloat kDPadHitSlop = 8.0;
         return;
     }
 
-    CGFloat btnSize = 30.0;
+    CGFloat btnSize = 44.0;
     CGRect menuSafe = !CGRectIsEmpty(_clampedArea) ? _clampedArea : UIEdgeInsetsInsetRect(bounds, view.safeAreaInsets);
     CGPoint pos;
     if (_groupVisible[OSCGroupCenterBar]) {
@@ -1794,9 +1944,39 @@ static const CGFloat kDPadHitSlop = 8.0;
         [self dismissSettingsCard];
         return;
     }
-    [self exitEditMode];
-    [self resetAllInputs];
     [self presentSettingsCard];
+}
+
+- (void)syncSettingsCardModeSelection {
+    if (_modeSegmentedControl == nil) {
+        return;
+    }
+    switch (_configuredLevel) {
+        case OnScreenControlsLevelOff:
+            _modeSegmentedControl.selectedSegmentIndex = 0;
+            break;
+        case OnScreenControlsLevelAuto:
+            _modeSegmentedControl.selectedSegmentIndex = 1;
+            break;
+        case OnScreenControlsLevelSimple:
+            _modeSegmentedControl.selectedSegmentIndex = 2;
+            break;
+        case OnScreenControlsLevelFull:
+            _modeSegmentedControl.selectedSegmentIndex = 3;
+            break;
+        default:
+            _modeSegmentedControl.selectedSegmentIndex = UISegmentedControlNoSegment;
+            break;
+    }
+}
+
+- (void)applyActionRowAxisForTraits:(UITraitCollection *)traits {
+    if (_settingsActionRow == nil) {
+        return;
+    }
+    BOOL isAX = UIContentSizeCategoryIsAccessibilityCategory(traits.preferredContentSizeCategory);
+    _settingsActionRow.axis = isAX ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    _settingsActionRow.distribution = isAX ? UIStackViewDistributionFill : UIStackViewDistributionFillProportionally;
 }
 
 - (void)presentSettingsCard {
@@ -1804,124 +1984,208 @@ static const CGFloat kDPadHitSlop = 8.0;
     if (view == nil) {
         return;
     }
+    if (_settingsBackdropView != nil) {
+        [view bringSubviewToFront:_settingsBackdropView];
+        return;
+    }
+    [self exitEditMode];
+    [self resetAllInputs];
 
     UIView *backdrop = [[UIView alloc] initWithFrame:view.bounds];
     backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.25];
+    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+    backdrop.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    backdrop.accessibilityViewIsModal = YES;
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(settingsBackdropTapped:)];
-    tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
     [backdrop addGestureRecognizer:tap];
+    _settingsBackdropTapGesture = tap;
 
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark];
     UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:blur];
     card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     card.layer.cornerRadius = 16.0;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.masksToBounds = YES;
     card.layer.borderWidth = 1.0;
-    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    card.layer.borderColor = [UIColor.labelColor colorWithAlphaComponent:0.20].CGColor;
     [backdrop addSubview:card];
+
+    UIScrollView *scrollView = [[UIScrollView alloc] init];
+    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    scrollView.alwaysBounceVertical = NO;
+    scrollView.showsVerticalScrollIndicator = YES;
+    [card.contentView addSubview:scrollView];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12.0;
-    [card.contentView addSubview:stack];
+    [scrollView addSubview:stack];
 
     // Title
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = @"On-Screen Controls";
-    titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-    titleLabel.textColor = [UIColor whiteColor];
+    titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.textColor = UIColor.labelColor;
     titleLabel.textAlignment = NSTextAlignmentCenter;
+    titleLabel.numberOfLines = 0;
     [stack addArrangedSubview:titleLabel];
 
-    // Mode segmented control
-    UISegmentedControl *modeControl = [[UISegmentedControl alloc] initWithItems:@[@"Hide", @"Simple", @"Full"]];
-    if (_userHidden) {
-        modeControl.selectedSegmentIndex = 0;
-    } else if (_level == OnScreenControlsLevelSimple) {
-        modeControl.selectedSegmentIndex = 1;
-    } else if (_level == OnScreenControlsLevelFull) {
-        modeControl.selectedSegmentIndex = 2;
-    } else {
-        modeControl.selectedSegmentIndex = UISegmentedControlNoSegment;
-    }
-    [modeControl addTarget:self action:@selector(modeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    // Mode segmented control (Off | Auto | Simple | Full)
+    __weak OnScreenControls *weakSelf = self;
+    UIAction *offAction = [UIAction actionWithTitle:@"Off" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        [weakSelf resetAllInputs];
+        [weakSelf setConfiguredLevel:OnScreenControlsLevelOff];
+    }];
+    UIAction *autoAction = [UIAction actionWithTitle:@"Auto" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        [weakSelf resetAllInputs];
+        [weakSelf setConfiguredLevel:OnScreenControlsLevelAuto];
+    }];
+    autoAction.accessibilityLabel = @"Automatic";
+    UIAction *simpleAction = [UIAction actionWithTitle:@"Simple" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        [weakSelf resetAllInputs];
+        [weakSelf setConfiguredLevel:OnScreenControlsLevelSimple];
+    }];
+    UIAction *fullAction = [UIAction actionWithTitle:@"Full" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        [weakSelf resetAllInputs];
+        [weakSelf setConfiguredLevel:OnScreenControlsLevelFull];
+    }];
+
+    UISegmentedControl *modeControl = [[UISegmentedControl alloc] initWithFrame:CGRectZero actions:@[offAction, autoAction, simpleAction, fullAction]];
+    modeControl.apportionsSegmentWidthsByContent = YES;
+    modeControl.accessibilityLabel = @"On-screen controls mode";
+    [modeControl.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
     [stack addArrangedSubview:modeControl];
     _modeSegmentedControl = modeControl;
+    [self syncSettingsCardModeSelection];
 
     // Opacity slider
-    _opacityValueLabel = [[UILabel alloc] init];
-    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightMedium];
-    _opacityValueLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
-    _opacityValueLabel.textAlignment = NSTextAlignmentRight;
+    _opacityValueLabel = [self makeMonospacedReadoutLabel];
     _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_userOpacity * 100.0f)];
 
     _opacitySlider = [[UISlider alloc] init];
     _opacitySlider.minimumValue = kMinOpacity;
     _opacitySlider.maximumValue = kMaxOpacity;
     _opacitySlider.value = _userOpacity;
+    _opacitySlider.accessibilityLabel = @"Opacity";
+    _opacitySlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", (int)lroundf(_userOpacity * 100.0f)];
+    [_opacitySlider.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
     [_opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Opacity" valueLabel:_opacityValueLabel slider:_opacitySlider]];
 
     // Size slider
-    _scaleValueLabel = [[UILabel alloc] init];
-    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightMedium];
-    _scaleValueLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
-    _scaleValueLabel.textAlignment = NSTextAlignmentRight;
+    _scaleValueLabel = [self makeMonospacedReadoutLabel];
     _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_userScale * 100.0f)];
 
     _scaleSlider = [[UISlider alloc] init];
     _scaleSlider.minimumValue = kMinScale;
     _scaleSlider.maximumValue = kMaxScale;
     _scaleSlider.value = _userScale;
+    _scaleSlider.accessibilityLabel = @"Size";
+    _scaleSlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", (int)lroundf(_userScale * 100.0f)];
+    [_scaleSlider.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
     [_scaleSlider addTarget:self action:@selector(scaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Size" valueLabel:_scaleValueLabel slider:_scaleSlider]];
 
     // Haptics switch
     UILabel *hapticsLabel = [[UILabel alloc] init];
     hapticsLabel.text = @"Haptics";
-    hapticsLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
-    hapticsLabel.textColor = [UIColor whiteColor];
+    hapticsLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    hapticsLabel.adjustsFontForContentSizeCategory = YES;
+    hapticsLabel.textColor = UIColor.labelColor;
+    hapticsLabel.numberOfLines = 0;
 
     _hapticsSwitch = [[UISwitch alloc] init];
     _hapticsSwitch.on = _hapticsEnabled;
+    _hapticsSwitch.accessibilityLabel = @"Haptics";
     [_hapticsSwitch addTarget:self action:@selector(hapticsSwitchChanged:) forControlEvents:UIControlEventValueChanged];
 
     UIStackView *hapticsRow = [[UIStackView alloc] initWithArrangedSubviews:@[hapticsLabel, _hapticsSwitch]];
     hapticsRow.axis = UILayoutConstraintAxisHorizontal;
     hapticsRow.alignment = UIStackViewAlignmentCenter;
+    hapticsRow.spacing = 8.0;
+    [hapticsRow.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
     [stack addArrangedSubview:hapticsRow];
 
     // Action buttons
     UIButton *editBtn = [self makePanelButtonWithTitle:@"Edit Layout" filled:NO action:@selector(enterEditModeTapped)];
+    editBtn.accessibilityLabel = @"Edit layout";
     UIButton *resetBtn = [self makePanelButtonWithTitle:@"Reset" filled:NO action:@selector(resetSettingsTapped)];
+    resetBtn.accessibilityLabel = @"Reset";
     UIButton *doneBtn = [self makePanelButtonWithTitle:@"Done" filled:YES action:@selector(dismissSettingsCard)];
+    doneBtn.accessibilityLabel = @"Done";
 
     UIStackView *actionRow = [[UIStackView alloc] initWithArrangedSubviews:@[editBtn, resetBtn, doneBtn]];
-    actionRow.axis = UILayoutConstraintAxisHorizontal;
-    actionRow.distribution = UIStackViewDistributionFillProportionally;
     actionRow.spacing = 8.0;
+    _settingsActionRow = actionRow;
+    [self applyActionRowAxisForTraits:view.traitCollection];
     [stack addArrangedSubview:actionRow];
+
+    if (@available(iOS 17.0, *)) {
+        [backdrop registerForTraitChanges:@[[UITraitPreferredContentSizeCategory class]]
+                              withHandler:^(__kindof id<UITraitEnvironment> traitEnvironment, UITraitCollection *previousTraitCollection) {
+            [weakSelf applyActionRowAxisForTraits:traitEnvironment.traitCollection];
+        }];
+    } else {
+        _contentSizeObserver = [[NSNotificationCenter defaultCenter] addObserverForName:UIContentSizeCategoryDidChangeNotification
+                                                                                 object:nil
+                                                                                  queue:[NSOperationQueue mainQueue]
+                                                                             usingBlock:^(NSNotification *note) {
+            OnScreenControls *strongSelf = weakSelf;
+            if (strongSelf != nil && strongSelf->_settingsBackdropView != nil) {
+                [strongSelf applyActionRowAxisForTraits:strongSelf->_settingsBackdropView.traitCollection];
+            }
+        }];
+    }
+
+    NSLayoutConstraint *prefWidth = [card.widthAnchor constraintEqualToConstant:340.0];
+    prefWidth.priority = UILayoutPriorityDefaultHigh;
+    NSLayoutConstraint *prefHeight = [card.heightAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.heightAnchor];
+    prefHeight.priority = UILayoutPriorityDefaultHigh;
 
     [NSLayoutConstraint activateConstraints:@[
         [card.centerXAnchor constraintEqualToAnchor:backdrop.safeAreaLayoutGuide.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:backdrop.safeAreaLayoutGuide.centerYAnchor],
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:backdrop.safeAreaLayoutGuide.topAnchor constant:12.0],
         [card.bottomAnchor constraintLessThanOrEqualToAnchor:backdrop.safeAreaLayoutGuide.bottomAnchor constant:-12.0],
-        [card.centerYAnchor constraintEqualToAnchor:backdrop.safeAreaLayoutGuide.centerYAnchor],
-        [card.widthAnchor constraintEqualToConstant:310.0],
+        [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:backdrop.safeAreaLayoutGuide.leadingAnchor constant:12.0],
+        [card.trailingAnchor constraintLessThanOrEqualToAnchor:backdrop.safeAreaLayoutGuide.trailingAnchor constant:-12.0],
+        [card.widthAnchor constraintLessThanOrEqualToAnchor:backdrop.safeAreaLayoutGuide.widthAnchor constant:-24.0],
+        prefWidth,
+        prefHeight,
 
-        [stack.topAnchor constraintEqualToAnchor:card.contentView.topAnchor constant:16.0],
-        [stack.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor constant:-16.0],
-        [stack.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor constant:16.0],
-        [stack.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor constant:-16.0],
+        [scrollView.topAnchor constraintEqualToAnchor:card.contentView.topAnchor],
+        [scrollView.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor],
+        [scrollView.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor],
+        [scrollView.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor],
+
+        [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:16.0],
+        [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-16.0],
+        [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:16.0],
+        [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-16.0],
+        [stack.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor constant:-32.0],
     ]];
 
     [view addSubview:backdrop];
     _settingsBackdropView = backdrop;
     _settingsCardView = card;
-    _menuButton.alpha = 0.9;
+    _menuButton.alpha = 1.0;
+}
+
+- (UILabel *)makeMonospacedReadoutLabel {
+    UILabel *label = [[UILabel alloc] init];
+    UIFont *monoBase = [UIFont monospacedDigitSystemFontOfSize:14.0 weight:UIFontWeightMedium];
+    label.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleSubheadline] scaledFontForFont:monoBase maximumPointSize:24.0];
+    label.adjustsFontForContentSizeCategory = YES;
+    label.textColor = UIColor.labelColor;
+    label.textAlignment = NSTextAlignmentRight;
+    [label setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [label setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    return label;
 }
 
 - (UIView *)makeSliderRowWithTitle:(NSString *)title
@@ -1929,11 +2193,15 @@ static const CGFloat kDPadHitSlop = 8.0;
                             slider:(UISlider *)slider {
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = title;
-    titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
-    titleLabel.textColor = [UIColor whiteColor];
+    titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.textColor = UIColor.labelColor;
+    titleLabel.numberOfLines = 0;
 
     UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, valueLabel]];
     header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentFirstBaseline;
+    header.spacing = 8.0;
 
     UIStackView *container = [[UIStackView alloc] initWithArrangedSubviews:@[header, slider]];
     container.axis = UILayoutConstraintAxisVertical;
@@ -1942,59 +2210,71 @@ static const CGFloat kDPadHitSlop = 8.0;
 }
 
 - (UIButton *)makePanelButtonWithTitle:(NSString *)title filled:(BOOL)filled action:(SEL)action {
-    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+    UIButtonConfiguration *config = filled
+        ? [UIButtonConfiguration filledButtonConfiguration]
+        : [UIButtonConfiguration grayButtonConfiguration];
     config.title = title;
-    config.baseForegroundColor = [UIColor whiteColor];
-    config.contentInsets = NSDirectionalEdgeInsetsMake(8.0, 10.0, 8.0, 10.0);
-    config.background.backgroundColor = filled ? [UIColor systemBlueColor] : [UIColor colorWithWhite:1.0 alpha:0.14];
-    config.background.cornerRadius = 8.0;
+    if (!filled) {
+        config.baseForegroundColor = UIColor.labelColor;
+    }
+    config.contentInsets = NSDirectionalEdgeInsetsMake(10.0, 12.0, 10.0, 12.0);
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    config.background.cornerRadius = 10.0;
     config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey,id> *(NSDictionary<NSAttributedStringKey,id> *incoming) {
         NSMutableDictionary *attrs = [incoming mutableCopy];
-        attrs[NSFontAttributeName] = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        UIFontDescriptor *desc = [[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline] fontDescriptor];
+        UIFontDescriptor *boldDesc = [desc fontDescriptorWithSymbolicTraits:UIFontDescriptorTraitBold];
+        attrs[NSFontAttributeName] = [UIFont fontWithDescriptor:(boldDesc ?: desc) size:0.0];
         return attrs;
     };
     UIButton *btn = [UIButton buttonWithConfiguration:config primaryAction:nil];
+    btn.layer.cornerCurve = kCACornerCurveContinuous;
+    btn.titleLabel.adjustsFontForContentSizeCategory = YES;
+    btn.titleLabel.numberOfLines = 0;
+    btn.titleLabel.textAlignment = NSTextAlignmentCenter;
+    [btn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer == _settingsBackdropTapGesture && _settingsCardView != nil) {
+        CGPoint pt = [touch locationInView:_settingsCardView];
+        return ![_settingsCardView pointInside:pt withEvent:nil];
+    }
+    return YES;
+}
+
 - (void)settingsBackdropTapped:(UITapGestureRecognizer *)gesture {
-    CGPoint pt = [gesture locationInView:_settingsBackdropView];
-    if (_settingsCardView != nil && !CGRectContainsPoint(_settingsCardView.frame, pt)) {
+    if (gesture.state == UIGestureRecognizerStateEnded) {
         [self dismissSettingsCard];
     }
 }
 
 - (void)dismissSettingsCard {
+    if (_contentSizeObserver != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_contentSizeObserver];
+        _contentSizeObserver = nil;
+    }
     [_settingsBackdropView removeFromSuperview];
     _settingsBackdropView = nil;
+    _settingsBackdropTapGesture = nil;
     _settingsCardView = nil;
-    _menuButton.alpha = 0.42;
-}
-
-- (void)modeSegmentChanged:(UISegmentedControl *)sender {
-    [self resetAllInputs];
-    switch (sender.selectedSegmentIndex) {
-        case 0:
-            _userHidden = YES;
-            break;
-        case 1:
-            _userHidden = NO;
-            _level = OnScreenControlsLevelSimple;
-            break;
-        case 2:
-            _userHidden = NO;
-            _level = OnScreenControlsLevelFull;
-            break;
-        default:
-            break;
-    }
-    [self updateControls];
+    _modeSegmentedControl = nil;
+    _opacitySlider = nil;
+    _opacityValueLabel = nil;
+    _scaleSlider = nil;
+    _scaleValueLabel = nil;
+    _hapticsSwitch = nil;
+    _settingsActionRow = nil;
+    _menuButton.alpha = 0.88;
 }
 
 - (void)opacitySliderChanged:(UISlider *)sender {
     _userOpacity = sender.value;
-    _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_userOpacity * 100.0f)];
+    int percent = (int)lroundf(_userOpacity * 100.0f);
+    _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", percent];
+    _opacitySlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", percent];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _containerLayer.opacity = _userOpacity;
@@ -2004,7 +2284,9 @@ static const CGFloat kDPadHitSlop = 8.0;
 
 - (void)scaleSliderChanged:(UISlider *)sender {
     _userScale = sender.value;
-    _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_userScale * 100.0f)];
+    int percent = (int)lroundf(_userScale * 100.0f);
+    _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", percent];
+    _scaleSlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", percent];
     [self updateLayout];
     [self savePreferences];
 }
@@ -2023,10 +2305,16 @@ static const CGFloat kDPadHitSlop = 8.0;
     }
     [self savePreferences];
 
+    int opacityPercent = (int)lroundf(_userOpacity * 100.0f);
     _opacitySlider.value = _userOpacity;
-    _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_userOpacity * 100.0f)];
+    _opacityValueLabel.text = [NSString stringWithFormat:@"%d%%", opacityPercent];
+    _opacitySlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", opacityPercent];
+
+    int scalePercent = (int)lroundf(_userScale * 100.0f);
     _scaleSlider.value = _userScale;
-    _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(_userScale * 100.0f)];
+    _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", scalePercent];
+    _scaleSlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", scalePercent];
+
     _hapticsSwitch.on = _hapticsEnabled;
 
     [CATransaction begin];
@@ -2039,17 +2327,20 @@ static const CGFloat kDPadHitSlop = 8.0;
 #pragma mark - Drag-to-Reposition Layout Editor
 
 - (void)enterEditModeTapped {
-    if (_userHidden) {
-        _userHidden = NO;
-        [self updateControls];
-    }
     [self dismissSettingsCard];
     [self enterEditMode];
 }
 
 - (void)enterEditMode {
     UIView *view = _view;
-    if (view == nil || _editOverlayView != nil) {
+    if (view == nil) {
+        return;
+    }
+    [self dismissSettingsCard];
+    if (_level == OnScreenControlsLevelOff) {
+        [self toggleVisibility];
+    }
+    if (_editOverlayView != nil) {
         return;
     }
     [self resetAllInputs];
@@ -2057,27 +2348,38 @@ static const CGFloat kDPadHitSlop = 8.0;
     UIView *overlay = [[UIView alloc] initWithFrame:view.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.20];
+    overlay.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    overlay.accessibilityViewIsModal = YES;
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditPan:)];
     [overlay addGestureRecognizer:pan];
 
     // Top instruction bar
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark];
     UIVisualEffectView *bar = [[UIVisualEffectView alloc] initWithEffect:blur];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     bar.layer.cornerRadius = 12.0;
+    bar.layer.cornerCurve = kCACornerCurveContinuous;
     bar.layer.masksToBounds = YES;
     bar.layer.borderWidth = 1.0;
-    bar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+    bar.layer.borderColor = [UIColor.labelColor colorWithAlphaComponent:0.20].CGColor;
     [overlay addSubview:bar];
 
     UILabel *hintLabel = [[UILabel alloc] init];
     hintLabel.text = @"Drag controls to move";
-    hintLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
-    hintLabel.textColor = [UIColor whiteColor];
+    hintLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    hintLabel.adjustsFontForContentSizeCategory = YES;
+    hintLabel.textColor = UIColor.labelColor;
+    hintLabel.numberOfLines = 0;
+    [hintLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
 
     UIButton *resetBtn = [self makePanelButtonWithTitle:@"Reset" filled:NO action:@selector(resetEditLayoutTapped)];
+    resetBtn.accessibilityLabel = @"Reset layout";
+    [resetBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     UIButton *doneBtn = [self makePanelButtonWithTitle:@"Done" filled:YES action:@selector(exitEditMode)];
+    doneBtn.accessibilityLabel = @"Done editing layout";
+    [doneBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
     UIStackView *barStack = [[UIStackView alloc] initWithArrangedSubviews:@[hintLabel, resetBtn, doneBtn]];
     barStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2089,6 +2391,8 @@ static const CGFloat kDPadHitSlop = 8.0;
     [NSLayoutConstraint activateConstraints:@[
         [bar.centerXAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.centerXAnchor],
         [bar.topAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.topAnchor constant:12.0],
+        [bar.leadingAnchor constraintGreaterThanOrEqualToAnchor:overlay.safeAreaLayoutGuide.leadingAnchor constant:12.0],
+        [bar.trailingAnchor constraintLessThanOrEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-12.0],
         [barStack.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:8.0],
         [barStack.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-8.0],
         [barStack.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:14.0],
@@ -2123,7 +2427,7 @@ static const CGFloat kDPadHitSlop = 8.0;
         outline.fillColor = [UIColor clearColor].CGColor;
         outline.strokeColor = (i == _draggingGroup)
             ? [UIColor systemYellowColor].CGColor
-            : [UIColor colorWithWhite:1.0 alpha:0.65].CGColor;
+            : [UIColor.labelColor colorWithAlphaComponent:0.65].CGColor;
         outline.lineWidth = (i == _draggingGroup) ? 2.0 : 1.25;
         outline.lineDashPattern = @[@5, @4];
         [_editOverlayView.layer addSublayer:outline];

@@ -48,6 +48,11 @@ static NSString* const RETIRED_VIDEO_LAYER = @"MLRetiredVideoLayer";
 static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 #endif
 
+#if !TARGET_OS_TV
+@interface StreamView () <OnScreenControlsDelegate>
+@end
+#endif
+
 @implementation StreamView {
     OnScreenControls* onScreenControls;
     
@@ -137,18 +142,10 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     self->touchHandler = [self makeTouchHandlerForAbsoluteMode:settings.absoluteTouchMode];
     
     onScreenControls = [[OnScreenControls alloc] initWithView:self controllerSup:controllerSupport streamConfig:streamConfig];
+    onScreenControls.delegate = self;
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
-    if (settings.absoluteTouchMode) {
-        Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
-        [onScreenControls setLevel:OnScreenControlsLevelOff];
-    }
-    else if (level == OnScreenControlsLevelAuto) {
-        [controllerSupport initAutoOnScreenControlMode:onScreenControls];
-    }
-    else {
-        Log(LOG_I, @"Setting manual on-screen controls level: %d", (int)level);
-        [onScreenControls setLevel:level];
-    }
+    Log(LOG_I, @"Initializing on-screen controls level: %d", (int)level);
+    [onScreenControls initializeWithConfiguredLevel:level];
     
     // It would be nice to just use GCMouse on iOS 14+ and the older API on iOS 13
     // but unfortunately that isn't possible today. GCMouse doesn't recognize many
@@ -241,6 +238,52 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 
 - (void) resetOnScreenControls {
     [onScreenControls resetAllInputs];
+}
+
+- (OnScreenControlsLevel) getConfiguredOscLevel {
+    if (onScreenControls == nil) {
+        return OnScreenControlsLevelOff;
+    }
+    return [onScreenControls getConfiguredLevel];
+}
+
+- (void) setOnScreenControlsLevel:(OnScreenControlsLevel)level {
+    [onScreenControls setConfiguredLevel:level];
+}
+
+- (void) toggleOnScreenControls {
+    [onScreenControls toggleVisibility];
+}
+
+- (void) showOnScreenControlsCustomizer {
+    if (onScreenControls == nil) {
+        return;
+    }
+    if (!oscShown) {
+        [self showOnScreenControls];
+    }
+    [onScreenControls presentSettingsCard];
+}
+
+- (void) enterOnScreenControlsEditMode {
+    if (onScreenControls == nil) {
+        return;
+    }
+    if (!oscShown) {
+        [self showOnScreenControls];
+    }
+    [onScreenControls enterEditMode];
+}
+
+- (void) setHostKeysVisible:(BOOL)visible {
+    [onScreenControls setHostKeysVisible:visible];
+}
+
+- (void) onScreenControlsDidChangeConfiguredLevel:(OnScreenControlsLevel)configuredLevel
+                                   effectiveLevel:(OnScreenControlsLevel)effectiveLevel {
+    if ([interactionDelegate respondsToSelector:@selector(onScreenControlsDidChange:effectiveLevel:)]) {
+        [interactionDelegate onScreenControlsDidChange:configuredLevel effectiveLevel:effectiveLevel];
+    }
 }
 #endif
 
@@ -360,22 +403,6 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     ignoringTouchesUntilLift = YES;
 
     [onScreenControls resetAllInputs];
-    if (absolute) {
-        [onScreenControls setLevel:OnScreenControlsLevelOff];
-    }
-    else {
-        TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
-        OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
-        if (level == OnScreenControlsLevelAuto) {
-            [controllerSupportRef initAutoOnScreenControlMode:onScreenControls];
-        }
-        else {
-            [onScreenControls setLevel:level];
-        }
-        if (oscShown) {
-            [onScreenControls show];
-        }
-    }
 }
 
 // While touches from before a mode switch are down, nothing reaches either touch path. The
@@ -977,6 +1004,39 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
                    distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
 }
 
+- (NSSet*)routeTouchesThroughOnScreenControls:(NSSet*)touches
+                                     handler:(NSSet<UITouch *> *(^)(NSSet<UITouch *> *))handler {
+    if (onScreenControls == nil || touches.count == 0) {
+        return touches;
+    }
+    BOOL nativePen = [self isNativePenActive];
+    NSMutableSet* oscCandidates = nil;
+    NSMutableSet* bypassed = nil;
+    for (UITouch* touch in touches) {
+        if (touch.type == UITouchTypeIndirectPointer || (nativePen && touch.type == UITouchTypePencil)) {
+            if (bypassed == nil) {
+                bypassed = [NSMutableSet set];
+            }
+            [bypassed addObject:touch];
+        } else {
+            if (oscCandidates == nil) {
+                oscCandidates = [NSMutableSet set];
+            }
+            [oscCandidates addObject:touch];
+        }
+    }
+    if (oscCandidates.count == 0) {
+        return touches;
+    }
+    NSSet<UITouch*>* remaining = handler(oscCandidates);
+    if (bypassed.count == 0) {
+        return remaining;
+    }
+    NSMutableSet* combined = [remaining mutableCopy];
+    [combined unionSet:bypassed];
+    return combined;
+}
+
 #endif
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -993,20 +1053,36 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     [self startInteractionTimer];
     
 #if !TARGET_OS_TV
-    if ([self shouldIgnoreTouchesForModeSwitch:event] || [self beginFourFingerTapIfNeeded:event]) {
+    if ([self shouldIgnoreTouchesForModeSwitch:event]) {
+        return;
+    }
+    touches = [self routeTouchesThroughOnScreenControls:touches handler:^NSSet<UITouch *> *(NSSet<UITouch *> *candidates) {
+        return [self->onScreenControls handleTouchDownEvent:candidates];
+    }];
+    if ((onScreenControls == nil || ![onScreenControls hasActiveTouches]) &&
+        [self beginFourFingerTapIfNeeded:event]) {
+        return;
+    }
+    if (touches.count == 0) {
+        if (onScreenControls == nil || ![onScreenControls hasActiveTouches]) {
+            [self toggleKeyboardIfThreeTouches:event];
+        }
         return;
     }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         // Native touches don't reach the touch handler, but the keyboard gesture still applies
-        [self toggleKeyboardIfThreeTouches:event];
+        if (onScreenControls == nil || ![onScreenControls hasActiveTouches]) {
+            [self toggleKeyboardIfThreeTouches:event];
+        }
         return;
     }
-#endif
-    
+#else
     if (onScreenControls != nil) {
         touches = [onScreenControls handleTouchDownEvent:touches];
     }
+#endif
+    
     if (touches.count > 0) {
         // We still inform the touch handler even if we're going trigger the
         // keyboard activation gesture. This is important to ensure the touch
@@ -1238,10 +1314,6 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         [self shouldIgnoreTouchesForModeSwitch:event]) {
         return;
     }
-    touches = [self processNativeTouches:touches withEvent:event];
-    if (touches.count == 0) {
-        return;
-    }
     
     if (@available(iOS 13.4, *)) {
         UITouch *touch = [touches anyObject];
@@ -1263,13 +1335,24 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
             return;
         }
     }
-#endif
     
+    touches = [self routeTouchesThroughOnScreenControls:touches handler:^NSSet<UITouch *> *(NSSet<UITouch *> *candidates) {
+        return [self->onScreenControls handleTouchMovedEvent:candidates];
+    }];
+    if (touches.count == 0) {
+        return;
+    }
+    touches = [self processNativeTouches:touches withEvent:event];
+    if (touches.count == 0) {
+        return;
+    }
+#else
     hasUserInteracted = YES;
     
     if (onScreenControls != nil) {
         touches = [onScreenControls handleTouchMovedEvent:touches];
     }
+#endif
     if (touches.count > 0) {
         [touchHandler touchesMoved:touches withEvent:event];
     }
@@ -1333,15 +1416,21 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         }
         return;
     }
+    touches = [self routeTouchesThroughOnScreenControls:touches handler:^NSSet<UITouch *> *(NSSet<UITouch *> *candidates) {
+        return [self->onScreenControls handleTouchUpEvent:candidates];
+    }];
+    if (touches.count == 0) {
+        return;
+    }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         return;
     }
-#endif
-    
+#else
     if (onScreenControls != nil) {
         touches = [onScreenControls handleTouchUpEvent:touches];
     }
+#endif
     if (touches.count > 0) {
         [touchHandler touchesEnded:touches withEvent:event];
     }
@@ -1356,18 +1445,24 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE forTouches:touches withEvent:event];
         return;
     }
+    touches = [self routeTouchesThroughOnScreenControls:touches handler:^NSSet<UITouch *> *(NSSet<UITouch *> *candidates) {
+        return [self->onScreenControls handleTouchCancelledEvent:candidates];
+    }];
+    if (touches.count == 0) {
+        return;
+    }
     touches = [self processNativeTouches:touches withEvent:event];
     if (touches.count == 0) {
         return;
     }
-#endif
-    
+#else
     if (onScreenControls != nil) {
         touches = [onScreenControls handleTouchCancelledEvent:touches];
         if (touches.count == 0) {
             return;
         }
     }
+#endif
     
     [touchHandler touchesCancelled:touches withEvent:event];
     [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE

@@ -19,6 +19,8 @@
 @optional
 // Four fingers tapped the screen. The touches were not sent to the host.
 - (void) fourFingerTapRecognized;
+- (void) onScreenControlsDidChange:(OnScreenControlsLevel)configuredLevel
+                    effectiveLevel:(OnScreenControlsLevel)effectiveLevel;
 
 @end
 
@@ -46,6 +48,12 @@
 - (void) cancelAllNativeTouches;
 - (void) setOnScreenControlsArea:(CGRect)area;
 - (void) resetOnScreenControls;
+- (OnScreenControlsLevel) getConfiguredOscLevel;
+- (void) setOnScreenControlsLevel:(OnScreenControlsLevel)level;
+- (void) toggleOnScreenControls;
+- (void) showOnScreenControlsCustomizer;
+- (void) enterOnScreenControlsEditMode;
+- (void) setHostKeysVisible:(BOOL)visible;
 // Touchscreen (absolute) or Touchpad (relative), which can change while streaming
 - (BOOL) isAbsoluteTouchMode;
 - (void) setAbsoluteTouchMode:(BOOL)absolute;

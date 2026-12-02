@@ -25,6 +25,8 @@
 -(void) connectionEstablished;
 
 -(void) initAutoOnScreenControlMode:(OnScreenControls*)osc;
+-(void) disableAutoOnScreenControlMode;
+-(void) setOscEnabled:(BOOL)enabled;
 -(void) cleanup;
 -(Controller*) getOscController;
 

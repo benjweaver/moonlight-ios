@@ -982,6 +982,7 @@ static BOOL ArrivalNeedsReport(uint32_t reportedSession, uint32_t currentSession
         LiSendMultiControllerEvent(0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
     
+    [self setOscEnabled:(level != OnScreenControlsLevelOff)];
     [_osc setLevel:level];
 }
 
@@ -990,6 +991,36 @@ static BOOL ArrivalNeedsReport(uint32_t reportedSession, uint32_t currentSession
     _osc = osc;
     
     [self updateAutoOnScreenControlMode];
+}
+
+-(void) disableAutoOnScreenControlMode
+{
+    _osc = nil;
+}
+
+-(void) setOscEnabled:(BOOL)enabled
+{
+    bool newValue = enabled ? true : false;
+    if (_oscEnabled == newValue) {
+        return;
+    }
+    _oscEnabled = newValue;
+    if (!_oscEnabled && [Connection sessionGeneration] != 0) {
+        @synchronized(_oscController) {
+            _oscController.lastButtonFlags = 0;
+            _oscController.lastLeftTrigger = 0;
+            _oscController.lastRightTrigger = 0;
+            _oscController.lastLeftStickX = 0;
+            _oscController.lastLeftStickY = 0;
+            _oscController.lastRightStickX = 0;
+            _oscController.lastRightStickY = 0;
+        }
+        if (_oscController.mergedWithController == nil) {
+            LiSendMultiControllerEvent(0, [self getActiveGamepadMask], 0, 0, 0, 0, 0, 0, 0);
+        } else {
+            [self updateFinished:_oscController.mergedWithController];
+        }
+    }
 }
 
 -(Controller*) assignController:(GCController*)controller {
@@ -1080,9 +1111,8 @@ static BOOL ArrivalNeedsReport(uint32_t reportedSession, uint32_t currentSession
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     
     // Even if no gamepads are present, we will always count one if OSC is enabled,
-    // or it's set to auto and no keyboard or mouse is present. Absolute touch mode
-    // disables the OSC.
-    if (level != OnScreenControlsLevelOff && (![ControllerSupport hasKeyboardOrMouse] || level != OnScreenControlsLevelAuto) && !settings.absoluteTouchMode) {
+    // or it's set to auto and no keyboard or mouse is present.
+    if (level != OnScreenControlsLevelOff && (![ControllerSupport hasKeyboardOrMouse] || level != OnScreenControlsLevelAuto)) {
         mask |= 0x1;
     }
     

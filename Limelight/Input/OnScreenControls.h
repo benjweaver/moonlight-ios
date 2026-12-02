@@ -12,8 +12,6 @@
 @class ControllerSupport;
 @class StreamConfiguration;
 
-@interface OnScreenControls : NSObject
-
 typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
     OnScreenControlsLevelOff,
     OnScreenControlsLevelAuto,
@@ -26,18 +24,39 @@ typedef NS_ENUM(NSInteger, OnScreenControlsLevel) {
     OnScreenControlsLevelAutoGCExtendedGamepadWithStickButtons
 };
 
+@protocol OnScreenControlsDelegate <NSObject>
+@optional
+- (void) onScreenControlsDidChangeConfiguredLevel:(OnScreenControlsLevel)configuredLevel
+                                   effectiveLevel:(OnScreenControlsLevel)effectiveLevel;
+@end
+
+@interface OnScreenControls : NSObject
+
+@property (nonatomic, weak) id<OnScreenControlsDelegate> delegate;
+
 - (id) initWithView:(UIView*)view controllerSup:(ControllerSupport*)controllerSupport streamConfig:(StreamConfiguration*)streamConfig;
 - (NSSet<UITouch *> *) handleTouchDownEvent:(NSSet<UITouch *> *)touches;
 - (NSSet<UITouch *> *) handleTouchMovedEvent:(NSSet<UITouch *> *)touches;
 - (NSSet<UITouch *> *) handleTouchUpEvent:(NSSet<UITouch *> *)touches;
 - (NSSet<UITouch *> *) handleTouchCancelledEvent:(NSSet<UITouch *> *)touches;
+- (void) initializeWithConfiguredLevel:(OnScreenControlsLevel)configuredLevel;
+- (void) setConfiguredLevel:(OnScreenControlsLevel)configuredLevel;
+- (OnScreenControlsLevel) getConfiguredLevel;
 - (void) setLevel:(OnScreenControlsLevel)level;
 - (OnScreenControlsLevel) getLevel;
+- (void) toggleVisibility;
 - (void) show;
 - (void) setControlBounds:(CGRect)controlBounds;
 - (void) updateLayout;
 - (void) resetAllInputs;
 - (void) tearDown;
 - (BOOL) hasActiveTouches;
+
+#if !TARGET_OS_TV
+- (void) setHostKeysVisible:(BOOL)visible;
+- (void) presentSettingsCard;
+- (void) dismissSettingsCard;
+- (void) enterEditMode;
+#endif
 
 @end
