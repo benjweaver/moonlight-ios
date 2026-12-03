@@ -1027,12 +1027,8 @@ static NSMutableSet* hostList;
         _streamConfig.frameRate = automaticFrameRate ? 60 : storedFrameRate;
     }
     if (automaticSize && window != nil) {
-        CGSize size = [AutoStreamSize pixelSizeWithWindow:window hostPlatform:app.host.hostPlatform];
-        if (size.height > size.width && [[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.landscapeLock]) {
-            // Rotation Lock: the stream starts on its side though the device is upright. On a
-            // phone that is this size turned; anywhere it differs, the stream resizes once shown.
-            size = CGSizeMake(size.height, size.width);
-        }
+        BOOL landscapeLock = [[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.landscapeLock];
+        CGSize size = [AutoStreamSize pixelSizeWithWindow:window hostPlatform:app.host.hostPlatform landscape:landscapeLock];
         _streamConfig.width = (int)size.width;
         _streamConfig.height = (int)size.height;
     }

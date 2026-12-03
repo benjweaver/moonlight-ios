@@ -215,7 +215,7 @@ enum DeviceCapabilities {
     /// which offers them.
     @MainActor static func automaticSize(hostOffersKeys: Bool) -> PixelSize {
         guard let window = mainWindow else { return .zero }
-        let size = AutoStreamSize.pixelSize(window: window, hostPlatform: hostOffersKeys ? "macos" : nil)
+        let size = AutoStreamSize.pixelSize(window: window, hostPlatform: hostOffersKeys ? "macos" : "linux")
         return PixelSize(width: Int(size.width), height: Int(size.height))
     }
 }

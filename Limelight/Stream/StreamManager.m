@@ -209,9 +209,9 @@ static dispatch_group_t sLaunchRequestsInFlight;
 
     // Populate the config's version fields from serverinfo
     _config.appVersion = appversion;
-    NSString* hostPlatform = [serverInfoResp getStringTag:@"HostPlatform"];
-    if (hostPlatform != nil) {
-        _config.hostPlatform = hostPlatform;
+    NSString* hostPlatform = [[serverInfoResp getStringTag:@"HostPlatform"] trim];
+    if (hostPlatform.length > 0) {
+        _config.hostPlatform = hostPlatform.lowercaseString;
     }
     _config.gfeVersion = gfeVersion;
 

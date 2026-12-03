@@ -132,6 +132,8 @@
     UIButton *_touchModeKey;
     UIButton *_gameControlsKey;
     UIButton *_rotationLockKey; // Keeps the stream on its side however the device is held
+    BOOL _lastTouchModeKeyHidden;
+    BOOL _lastGameControlsKeyHidden;
 #endif
 }
 
@@ -422,7 +424,7 @@
 #define VK_LMENU 0xA4
 
 #define HOST_KEY_SIZE 44.0
-#define HOST_KEY_GAP 6.0   // Eight keys fit one bar of a phone on its side: 8 x 44 + 7 x 6 = 394 of 403 points
+#define HOST_KEY_GAP 5.0   // Eight keys fit one bar of a phone on its side with corner clearance: 8 x 44 + 7 x 5 = 387 of 388 points
 #define HOST_KEY_PITCH (HOST_KEY_SIZE + HOST_KEY_GAP)
 #define HOST_KEY_MARGIN 8.0  // From the screen's edge to a row of keys
 // Half the length of what cuts into a phone's side when it's held on its side, with a margin.
@@ -466,10 +468,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 }
 
 - (BOOL)hostHasKeys {
-    // Each host system has its own shortcuts, so a host that doesn't say what it is gets no keys.
-    // Both touch modes get them: the Touch Mode key is the way back from either one.
-    NSString* platform = _streamConfig.hostPlatform;
-    return [platform isEqualToString:@"macos"] || [platform isEqualToString:@"windows"];
+    return [AutoStreamSize hostHasKeysWithHostPlatform:_streamConfig.hostPlatform];
 }
 
 // The host has keys and they aren't hidden
@@ -542,20 +541,65 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 }
 
-- (UIMenu*)hostKeysPlacementMenu {
+- (NSString*)hostKeysPlacementTitle:(NSString*)placement {
+    if ([placement isEqualToString:HOST_KEYS_BOTTOM]) {
+        return @"Bar Along the Bottom";
+    }
+    if ([placement isEqualToString:HOST_KEYS_SIDE]) {
+        return @"Bar Down the Side";
+    }
+    return @"In the Black Bars";
+}
+
+- (UIMenu*)hostKeysPlacementActionsMenu {
     NSString* current = [AutoStreamSize hostKeysPlacement];
     __weak StreamFrameViewController* weakSelf = self;
+    NSMutableArray<UIAction*>* choices = [NSMutableArray array];
+    NSArray<NSArray<NSString*>*>* options = @[
+        @[HOST_KEYS_IN_BARS, @"In the Black Bars", @"rectangle.center.inset.filled"],
+        @[HOST_KEYS_BOTTOM, @"Bar Along the Bottom", @"rectangle.bottomthird.inset.filled"],
+        @[HOST_KEYS_SIDE, @"Bar Down the Side", @"rectangle.righthalf.inset.filled"],
+    ];
+    for (NSArray<NSString*>* option in options) {
+        BOOL selected = [option[0] isEqualToString:current];
+        UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
+                                             handler:^(UIAction* chosen) {
+            [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:StreamPreferenceKeys.hostKeysPlacement];
+            [weakSelf hostKeysPlacementChanged];
+        }];
+        action.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [choices addObject:action];
+    }
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:choices];
+}
 
-    OnScreenControlsLevel effectiveLevel = [_streamView getCurrentOscState];
-    OnScreenControlsLevel configuredLevel = [_streamView getConfiguredOscLevel];
-    BOOL oscActive = effectiveLevel != OnScreenControlsLevelOff;
-    UIAction* toggleOsc = [UIAction actionWithTitle:(oscActive ? @"Hide Game Controls" : @"Show Game Controls")
-                                              image:[UIImage systemImageNamed:(oscActive ? @"gamecontroller.fill" : @"gamecontroller")]
-                                         identifier:nil
-                                            handler:^(UIAction* chosen) {
-        [weakSelf gameControlsKeyPressed];
+- (UIMenu*)hideHostKeysInlineMenu {
+    __weak StreamFrameViewController* weakSelf = self;
+    // For games: every key goes, and a four-finger tap brings them back
+    UIAction* hide = [UIAction actionWithTitle:@"Hide Host Keys" image:[UIImage systemImageNamed:@"eye.slash"]
+                                    identifier:nil handler:^(UIAction* chosen) {
+        [weakSelf setHostKeysHidden:YES];
     }];
+    hide.subtitle = @"Tap with four fingers to show them";
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:@[hide]];
+}
 
+- (UIMenu*)hostKeysPlacementSubmenu {
+    UIMenu* hostKeysSubmenu = [UIMenu menuWithTitle:@"Host Keys"
+                                              image:[UIImage systemImageNamed:@"keyboard"]
+                                         identifier:nil
+                                            options:0
+                                           children:@[[self hostKeysPlacementActionsMenu], [self hideHostKeysInlineMenu]]];
+    hostKeysSubmenu.subtitle = [self hostKeysPlacementTitle:[AutoStreamSize hostKeysPlacement]];
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:@[hostKeysSubmenu]];
+}
+
+- (UIMenu*)gameControlsLevelsMenu {
+    __weak StreamFrameViewController* weakSelf = self;
+    OnScreenControlsLevel configuredLevel = [_streamView getConfiguredOscLevel];
     NSArray<NSNumber*>* oscLevels = @[
         @(OnScreenControlsLevelOff),
         @(OnScreenControlsLevelAuto),
@@ -574,9 +618,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
         action.state = (level == configuredLevel) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [oscLevelActions addObject:action];
     }
-    UIMenu* oscLevelsMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                          options:UIMenuOptionsDisplayInline children:oscLevelActions];
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:oscLevelActions];
+}
 
+- (UIMenu*)gameControlsActionsMenu {
+    __weak StreamFrameViewController* weakSelf = self;
     UIAction* customizeOsc = [UIAction actionWithTitle:@"Customize…"
                                                  image:[UIImage systemImageNamed:@"slider.horizontal.3"]
                                             identifier:nil
@@ -589,19 +636,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
                                                 handler:^(UIAction* chosen) {
         [weakSelf enterOnScreenControlsEditMode];
     }];
-    UIMenu* oscActionsMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                           options:UIMenuOptionsDisplayInline children:@[customizeOsc, editOscLayout]];
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:@[customizeOsc, editOscLayout]];
+}
 
-    UIMenu* gameControlsSubmenu = [UIMenu menuWithTitle:@"Game Controls"
-                                                  image:[UIImage systemImageNamed:(oscActive ? @"gamecontroller.fill" : @"gamecontroller")]
-                                             identifier:nil
-                                                options:0
-                                               children:@[oscLevelsMenu, oscActionsMenu]];
-    gameControlsSubmenu.subtitle = [self oscLevelDisplayName:configuredLevel];
-    UIMenu* gameSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                        options:UIMenuOptionsDisplayInline children:@[toggleOsc, gameControlsSubmenu]];
-
-    // Touch mode stays top-level so switching is 1 tap even when the Touch Mode key isn't shown
+- (UIMenu*)touchModeActionsMenu {
+    __weak StreamFrameViewController* weakSelf = self;
     BOOL absolute = [_streamView isAbsoluteTouchMode];
     UIAction* touchscreen = [UIAction actionWithTitle:@"Touchscreen" image:[UIImage systemImageNamed:TOUCHSCREEN_SYMBOL]
                                            identifier:nil handler:^(UIAction* chosen) {
@@ -613,54 +653,120 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [weakSelf setAbsoluteTouchMode:NO];
     }];
     touchpad.state = absolute ? UIMenuElementStateOff : UIMenuElementStateOn;
-    UIMenu* modes = [UIMenu menuWithTitle:@"Touch Mode" image:nil identifier:nil
-                                  options:UIMenuOptionsDisplayInline children:@[touchscreen, touchpad]];
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:@[touchscreen, touchpad]];
+}
 
-    NSMutableArray<UIAction*>* choices = [NSMutableArray array];
-    NSArray<NSArray<NSString*>*>* options = @[
-        @[HOST_KEYS_IN_BARS, @"In the Black Bars", @"rectangle.center.inset.filled"],
-        @[HOST_KEYS_BOTTOM, @"Bar Along the Bottom", @"rectangle.bottomthird.inset.filled"],
-        @[HOST_KEYS_SIDE, @"Bar Down the Side", @"rectangle.righthalf.inset.filled"],
-    ];
-    NSString* currentPlacementTitle = @"In the Black Bars";
-    for (NSArray<NSString*>* option in options) {
-        BOOL selected = [option[0] isEqualToString:current];
-        if (selected) {
-            currentPlacementTitle = option[1];
-        }
-        UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
-                                             handler:^(UIAction* chosen) {
-            [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:StreamPreferenceKeys.hostKeysPlacement];
-            [weakSelf hostKeysPlacementChanged];
+- (UIMenu*)gameControlsHostKeyMenu {
+    __weak StreamFrameViewController* weakSelf = self;
+    OnScreenControlsLevel effectiveLevel = [_streamView getCurrentOscState];
+    BOOL oscActive = effectiveLevel != OnScreenControlsLevelOff;
+    UIAction* toggleOsc = [UIAction actionWithTitle:(oscActive ? @"Hide Game Controls" : @"Show Game Controls")
+                                              image:[UIImage systemImageNamed:(oscActive ? @"gamecontroller.fill" : @"gamecontroller")]
+                                         identifier:nil
+                                            handler:^(UIAction* chosen) {
+        [weakSelf gameControlsKeyPressed];
+    }];
+    UIMenu* toggleSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                          options:UIMenuOptionsDisplayInline children:@[toggleOsc]];
+    return [UIMenu menuWithTitle:@"Game Controls"
+                        children:@[toggleSection, [self gameControlsLevelsMenu], [self gameControlsActionsMenu], [self hostKeysPlacementSubmenu]]];
+}
+
+- (UIMenu*)touchModeHostKeyMenu {
+    return [UIMenu menuWithTitle:@"Touch Mode"
+                        children:@[[self touchModeActionsMenu], [self hostKeysPlacementSubmenu]]];
+}
+
+- (UIMenu*)rotationLockHostKeyMenu {
+    UIMenu* rotationSection;
+    if (_streamConfig.automaticResolution) {
+        __weak StreamFrameViewController* weakSelf = self;
+        BOOL locked = [self rotationLocked];
+        UIAction* followDevice = [UIAction actionWithTitle:@"Follow Device"
+                                                     image:[UIImage systemImageNamed:@"lock.rotation.open"]
+                                                identifier:nil
+                                                   handler:^(UIAction* chosen) {
+            [weakSelf setRotationLocked:NO];
         }];
-        action.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [choices addObject:action];
+        followDevice.state = locked ? UIMenuElementStateOff : UIMenuElementStateOn;
+        UIAction* lockLandscape = [UIAction actionWithTitle:@"Lock to Landscape"
+                                                      image:[UIImage systemImageNamed:@"lock.rotation"]
+                                                 identifier:nil
+                                                    handler:^(UIAction* chosen) {
+            [weakSelf setRotationLocked:YES];
+        }];
+        lockLandscape.state = locked ? UIMenuElementStateOn : UIMenuElementStateOff;
+        rotationSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                        options:UIMenuOptionsDisplayInline children:@[followDevice, lockLandscape]];
     }
-    UIMenu* hostKeysSubmenu = [UIMenu menuWithTitle:@"Host Keys"
-                                              image:[UIImage systemImageNamed:@"keyboard"]
+    else {
+        UIAction* fixedAction = [UIAction actionWithTitle:@"Locked to Landscape"
+                                                    image:[UIImage systemImageNamed:@"lock.rotation"]
+                                               identifier:nil
+                                                  handler:^(UIAction* chosen) {}];
+        fixedAction.subtitle = @"Fixed resolution stays in landscape";
+        fixedAction.attributes = UIMenuElementAttributesDisabled;
+        rotationSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                        options:UIMenuOptionsDisplayInline children:@[fixedAction]];
+    }
+    return [UIMenu menuWithTitle:@"Rotation" children:@[rotationSection, [self hostKeysPlacementSubmenu]]];
+}
+
+- (UIMenu*)hostKeysPlacementMenu {
+    NSMutableArray<UIMenuElement*>* sections = [NSMutableArray arrayWithObject:[self hostKeysPlacementActionsMenu]];
+    NSMutableArray<UIMenuElement*>* hiddenControls = [NSMutableArray array];
+    if (_gameControlsKey != nil && _gameControlsKey.hidden) {
+        OnScreenControlsLevel effectiveLevel = [_streamView getCurrentOscState];
+        OnScreenControlsLevel configuredLevel = [_streamView getConfiguredOscLevel];
+        BOOL oscActive = effectiveLevel != OnScreenControlsLevelOff;
+        UIMenu* gameSubmenu = [UIMenu menuWithTitle:@"Game Controls"
+                                              image:[UIImage systemImageNamed:(oscActive ? @"gamecontroller.fill" : @"gamecontroller")]
                                          identifier:nil
                                             options:0
-                                           children:choices];
-    hostKeysSubmenu.subtitle = currentPlacementTitle;
-    UIMenu* placements = [UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                       options:UIMenuOptionsDisplayInline children:@[hostKeysSubmenu]];
-
-    // For games: every key goes, and a four-finger tap brings them back
-    UIAction* hide = [UIAction actionWithTitle:@"Hide Host Keys" image:[UIImage systemImageNamed:@"eye.slash"]
-                                    identifier:nil handler:^(UIAction* chosen) {
-        [weakSelf setHostKeysHidden:YES];
-    }];
-    hide.subtitle = @"Tap with four fingers to show them";
-    UIMenu* hiding = [UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                   options:UIMenuOptionsDisplayInline children:@[hide]];
-    return [UIMenu menuWithTitle:@"" children:@[gameSection, modes, placements, hiding]];
+                                           children:@[[self gameControlsLevelsMenu], [self gameControlsActionsMenu]]];
+        gameSubmenu.subtitle = [self oscLevelDisplayName:configuredLevel];
+        [hiddenControls addObject:gameSubmenu];
+    }
+    if (_touchModeKey != nil && _touchModeKey.hidden) {
+        BOOL absolute = [_streamView isAbsoluteTouchMode];
+        UIMenu* touchSubmenu = [UIMenu menuWithTitle:@"Touch Mode"
+                                               image:[UIImage systemImageNamed:(absolute ? TOUCHSCREEN_SYMBOL : TOUCHPAD_SYMBOL)]
+                                          identifier:nil
+                                             options:0
+                                            children:@[[self touchModeActionsMenu]]];
+        touchSubmenu.subtitle = absolute ? @"Touchscreen" : @"Touchpad";
+        [hiddenControls addObject:touchSubmenu];
+    }
+    if (hiddenControls.count > 0) {
+        [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                          options:UIMenuOptionsDisplayInline children:hiddenControls]];
+    }
+    [sections addObject:[self hideHostKeysInlineMenu]];
+    return [UIMenu menuWithTitle:@"Host Keys" children:sections];
 }
 
 - (void)refreshHostKeyMenus {
-    UIMenu* menu = [self hostKeysPlacementMenu];
-    for (UIButton* key in _hostKeys) {
-        key.menu = menu;
+    if (_hostKeys == nil) {
+        return;
     }
+    UIMenu* genericMenu = [self hostKeysPlacementMenu];
+    for (UIButton* key in _hostKeys) {
+        if (key == _gameControlsKey) {
+            key.menu = [self gameControlsHostKeyMenu];
+        }
+        else if (key == _touchModeKey) {
+            key.menu = [self touchModeHostKeyMenu];
+        }
+        else if (key == _rotationLockKey) {
+            key.menu = [self rotationLockHostKeyMenu];
+        }
+        else {
+            key.menu = genericMenu;
+        }
+    }
+    _lastTouchModeKeyHidden = _touchModeKey.hidden;
+    _lastGameControlsKeyHidden = _gameControlsKey.hidden;
 }
 
 // The picture takes or gives back the keys' bar, and the keys move
@@ -695,22 +801,32 @@ static NSInteger HostKeysFitting(CGFloat length) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.landscapeLock];
 }
 
-- (void)rotationLockPressed {
+- (void)setRotationLocked:(BOOL)locked {
     if (!_streamConfig.automaticResolution) {
-        // A fixed resolution is always on its side
-        [self showHints:@[@"A fixed resolution always stays on its side"] symbols:@[@"lock.rotation"]];
         return;
     }
-    BOOL locked = ![self rotationLocked];
+    if (locked == [self rotationLocked]) {
+        return;
+    }
     Log(LOG_I, @"%@ the stream's rotation", locked ? @"Locking" : @"Unlocking");
     [[NSUserDefaults standardUserDefaults] setBool:locked forKey:StreamPreferenceKeys.landscapeLock];
     [self updateRotationLockKey];
+    [self refreshHostKeyMenus];
     [self showHints:@[locked ? @"The stream stays on its side" : @"The stream follows the way you hold the device"]
                      symbols:@[locked ? @"lock.rotation" : @"lock.rotation.open"]];
     // The system turns the screen to an orientation that is still allowed, or back to the way
     // the device is held
     [self setNeedsUpdateOfSupportedInterfaceOrientations];
     [self.navigationController setNeedsUpdateOfSupportedInterfaceOrientations];
+}
+
+- (void)rotationLockPressed {
+    if (!_streamConfig.automaticResolution) {
+        // A fixed resolution is always on its side
+        [self showHints:@[@"A fixed resolution always stays on its side"] symbols:@[@"lock.rotation"]];
+        return;
+    }
+    [self setRotationLocked:![self rotationLocked]];
 }
 
 - (void)updateRotationLockKey {
@@ -728,7 +844,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // From StreamView: four fingers tapped the screen, and none of it reached the host
 - (void)fourFingerTapRecognized {
-    [self setHostKeysHidden:[self hostKeysShown]];
+    if ([self hostHasKeys]) {
+        [self setHostKeysHidden:[self hostKeysShown]];
+    }
+    else {
+        [self gameControlsKeyPressed];
+    }
 }
 
 - (void)gameControlsKeyPressed {
@@ -916,8 +1037,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     key.showsLargeContentViewer = YES;
     key.largeContentTitle = label;
     [key addInteraction:[[UILargeContentViewerInteraction alloc] init]];
-    // Touch and hold any key to choose where the keys go, or to hide them
-    key.menu = [self hostKeysPlacementMenu];
+    // Touch and hold any key for its contextual controls and host-key options (populated by refreshHostKeyMenus)
     key.hidden = YES;
     objc_setAssociatedObject(key, &HostKeySideKey, @(side), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self.view addSubview:key];
@@ -955,7 +1075,8 @@ static NSInteger HostKeysFitting(CGFloat length) {
     NSArray<NSNumber*>* shiftCommand = @[@(VK_LWIN), @(VK_LSHIFT)];
     NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
     UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[] side:HOST_KEY_RIGHT];
-    if ([_streamConfig.hostPlatform isEqualToString:@"macos"]) {
+    BOOL isMac = _streamConfig.hostPlatform != nil && [_streamConfig.hostPlatform caseInsensitiveCompare:@"macos"] == NSOrderedSame;
+    if (isMac) {
         _hostKeys = @[
             // System keys: Dock, Menu Bar, Mission Control, App Switcher.
             // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
@@ -1022,6 +1143,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _rotationLockKey = [self hostKeyWithSymbol:@"lock.rotation.open" label:@"Rotation Lock" action:@selector(rotationLockPressed) side:HOST_KEY_LEFT];
     _hostKeys = [@[_rotationLockKey] arrayByAddingObjectsFromArray:_hostKeys];
     [self updateRotationLockKey];
+    [self refreshHostKeyMenus];
     [self.view setNeedsLayout];
 }
 
@@ -1210,7 +1332,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     CGFloat sideWidth = bounds.size.height;
     CGFloat sideHeight = bounds.size.width;
     CGFloat reach = strip >= HOST_KEY_ISLAND_INSET ? HOST_KEY_ISLAND_REACH : HOST_KEY_NOTCH_REACH;
-    CGFloat columnTop = HOST_KEY_GAP;
+    CGFloat columnTop = HOST_KEY_SIDEWAYS_HOME_INSET;
     CGFloat bottom = sideHeight - HOST_KEY_SIDEWAYS_HOME_INSET;
     CGFloat islandTop = sideHeight / 2 - reach;
     CGFloat islandBottom = sideHeight / 2 + reach;
@@ -1253,6 +1375,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
         }
     }
     [_streamView setHostKeysVisible:anyKeyVisible];
+    if (_touchModeKey.hidden != _lastTouchModeKeyHidden || _gameControlsKey.hidden != _lastGameControlsKeyHidden) {
+        [self refreshHostKeyMenus];
+    }
     [self layoutOnScreenControlsArea];
 }
 
@@ -1371,20 +1496,21 @@ static NSInteger HostKeysFitting(CGFloat length) {
         BOOL islandLeft = hasCutout;
         BOOL islandRight = NO;
         BOOL turned = hasCutout && orientation == UIInterfaceOrientationLandscapeLeft;
-        // A phone on its side reports a top inset where its hidden status bar would be, but nothing
-        // covers that edge (the picture fills it too), so the columns run nearly to it
-        CGFloat columnTop = hasCutout ? CGRectGetMinY(bounds) + HOST_KEY_GAP : top;
+        // Keep outermost keys clear of the rounded display corners on both top and bottom
+        CGFloat cornerInset = MAX(safe.bottom, HOST_KEY_SIDEWAYS_HOME_INSET);
+        CGFloat columnTop = hasCutout ? CGRectGetMinY(bounds) + cornerInset : MAX(top, CGRectGetMinY(bounds) + safe.bottom);
+        CGFloat columnBottom = hasCutout ? CGRectGetMaxY(bounds) - cornerInset : bottom;
         CGFloat islandTop = CGRectGetMidY(bounds) - reach;
         CGFloat islandBottom = CGRectGetMidY(bounds) + reach;
 
-        NSInteger leftSlots = [self columnCapacityFromTop:columnTop bottom:bottom
+        NSInteger leftSlots = [self columnCapacityFromTop:columnTop bottom:columnBottom
                                                 islandTop:islandLeft ? islandTop : 0 islandBottom:islandLeft ? islandBottom : 0];
-        NSInteger rightSlots = [self columnCapacityFromTop:columnTop bottom:bottom
+        NSInteger rightSlots = [self columnCapacityFromTop:columnTop bottom:columnBottom
                                                  islandTop:islandRight ? islandTop : 0 islandBottom:islandRight ? islandBottom : 0];
         NSArray<NSArray<UIButton*>*>* sides = [self hostKeysForLeft:leftSlots right:rightSlots];
-        [self columnHostKeys:sides[0] x:CGRectGetMinX(bounds) + leftBar / 2 top:columnTop bottom:bottom
+        [self columnHostKeys:sides[0] x:CGRectGetMinX(bounds) + leftBar / 2 top:columnTop bottom:columnBottom
                    islandTop:islandLeft ? islandTop : 0 islandBottom:islandLeft ? islandBottom : 0 split:islandRight];
-        [self columnHostKeys:sides[1] x:CGRectGetMaxX(bounds) - rightBar / 2 top:columnTop bottom:bottom
+        [self columnHostKeys:sides[1] x:CGRectGetMaxX(bounds) - rightBar / 2 top:columnTop bottom:columnBottom
                    islandTop:islandRight ? islandTop : 0 islandBottom:islandRight ? islandBottom : 0 split:islandLeft];
         if (turned) {
             for (UIButton* key in _hostKeys) {
@@ -1415,9 +1541,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-        [self layoutHostKeys];
+        [self layoutStreamScreen];
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-        [self layoutHostKeys];
+        [self layoutStreamScreen];
     }];
 }
 

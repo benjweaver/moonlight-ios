@@ -56,10 +56,20 @@ final class AutoStreamSize: NSObject {
         return UIDevice.current.userInterfaceIdiom == .pad ? "bottom" : "bars"
     }
 
-    /// Whether a stream to this host shows host keys: the host says what system it runs, and the
-    /// keys aren't hidden.
+    /// Whether a stream to this host offers host keys at all: macOS and Windows do, unreported hosts
+    /// default to Windows host keys, and explicit Linux hosts get none.
+    @objc static func hostHasKeys(hostPlatform: String?) -> Bool {
+        guard let trimmed = hostPlatform?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return true
+        }
+        let normalized = trimmed.lowercased()
+        return normalized == "macos" || normalized == "windows"
+    }
+
+    /// Whether a stream to this host shows host keys: the host offers them, and they aren't hidden.
     @objc static func showsHostKeys(hostPlatform: String?) -> Bool {
-        guard let hostPlatform, ["macos", "windows"].contains(hostPlatform) else { return false }
+        guard hostHasKeys(hostPlatform: hostPlatform) else { return false }
         return !UserDefaults.standard.bool(forKey: StreamPreferenceKeys.hostKeysHidden)
     }
 
@@ -116,9 +126,26 @@ final class AutoStreamSize: NSObject {
                       height: even(viewSize.height - insets.top - insets.bottom))
     }
 
+    /// The same, for a window as it is now or turned to landscape when Rotation Lock is enabled.
+    @objc static func pixelSize(window: UIWindow, hostPlatform: String?, landscape: Bool) -> CGSize {
+        var size = window.bounds.size
+        var safe = window.safeAreaInsets
+        if landscape && size.height > size.width {
+            size = CGSize(width: size.height, height: size.width)
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                let side = safe.top
+                let bottom: CGFloat = safe.bottom > 0 ? 21 : 0
+                safe = UIEdgeInsets(top: 0, left: side, bottom: bottom, right: side)
+            } else {
+                safe = UIEdgeInsets(top: 0, left: 0, bottom: safe.bottom, right: 0)
+            }
+        }
+        return pixelSize(viewSize: size, safeArea: safe,
+                         scale: window.screen.scale, hostPlatform: hostPlatform)
+    }
+
     /// The same, for a window as it is now: upright or on its side, whichever way it is held.
     @objc static func pixelSize(window: UIWindow, hostPlatform: String?) -> CGSize {
-        pixelSize(viewSize: window.bounds.size, safeArea: window.safeAreaInsets,
-                  scale: window.screen.scale, hostPlatform: hostPlatform)
+        pixelSize(window: window, hostPlatform: hostPlatform, landscape: false)
     }
 }

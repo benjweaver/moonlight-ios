@@ -95,7 +95,8 @@
         host.pairState = PairStateUnknown;
     }
     
-    host.hostPlatform = [self getStringTag:@"HostPlatform"];
+    NSString *hostPlatform = [[self getStringTag:@"HostPlatform"] trim];
+    host.hostPlatform = hostPlatform.length > 0 ? hostPlatform.lowercaseString : nil;
     
     NSString *serverCodecModeString = [self getStringTag:@"ServerCodecModeSupport"];
     if (serverCodecModeString != nil) {

@@ -1152,7 +1152,8 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         SEL clicked = @selector(toolbarButtonClicked:);
         UIButton* doneKey = [self createKeyWithSymbol:@"keyboard.chevron.compact.down" imageNamed:nil label:@"Done" action:clicked keyCode:0x00 isToggleable:NO];
         NSArray<UIButton*>* keys;
-        if ([hostConfig.hostPlatform isEqualToString:@"macos"]) {
+        BOOL isMac = hostConfig.hostPlatform != nil && [hostConfig.hostPlatform caseInsensitiveCompare:@"macos"] == NSOrderedSame;
+        if (isMac) {
             // A Mac's own modifier keys, in the order of its keyboard. The key codes are the same:
             // the host maps the Windows key to Command and Alt to Option.
             keys = @[

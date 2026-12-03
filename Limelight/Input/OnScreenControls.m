@@ -60,6 +60,34 @@ static const CGFloat kDPadHitSlop = 8.0;
 @end
 
 #if !TARGET_OS_TV
+@interface OSCMenuButton : UIButton
+@end
+
+@implementation OSCMenuButton
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat dx = MAX(0.0, (44.0 - self.bounds.size.width) * 0.5);
+    CGFloat dy = MAX(0.0, (44.0 - self.bounds.size.height) * 0.5);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -dx, -dy), point);
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    if (highlighted) {
+        self.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.32];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.95].CGColor;
+        self.layer.borderWidth = 2.0;
+        self.transform = CGAffineTransformMakeScale(0.93, 0.93);
+    } else {
+        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.48];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.38].CGColor;
+        self.layer.borderWidth = 1.5;
+        self.transform = CGAffineTransformIdentity;
+    }
+}
+
+@end
+
 @interface OnScreenControls () <UIGestureRecognizerDelegate>
 @end
 #endif
@@ -1874,36 +1902,30 @@ static const CGFloat kDPadHitSlop = 8.0;
         return;
     }
 
-    BOOL shouldShowMenu = _visible && (_level != OnScreenControlsLevelOff || !_hostKeysVisible);
+    // Host keys include Game Controls (long-press opens Customize & options), so only show the
+    // fallback pill when host keys are off/hidden and on-screen controls are visible.
+    BOOL shouldShowMenu = _visible && (_level != OnScreenControlsLevelOff) && !_hostKeysVisible;
     if (!shouldShowMenu) {
         [_menuButton removeFromSuperview];
         return;
     }
 
     if (_menuButton == nil) {
-        UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
-        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleBody
-                                                                                              scale:UIImageSymbolScaleMedium];
-        config.image = [UIImage systemImageNamed:@"gearshape.fill" withConfiguration:symCfg];
-        config.baseForegroundColor = UIColor.labelColor;
-        config.background.visualEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark];
-        config.background.cornerRadius = 22.0;
-        config.background.strokeColor = [UIColor.labelColor colorWithAlphaComponent:0.25];
-        config.background.strokeWidth = 1.0;
-
-        UIButton *btn = [UIButton buttonWithConfiguration:config primaryAction:nil];
+        OSCMenuButton *btn = [OSCMenuButton buttonWithType:UIButtonTypeCustom];
         btn.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-        btn.layer.cornerRadius = 22.0;
+        btn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.90];
         btn.layer.cornerCurve = kCACornerCurveContinuous;
         btn.layer.zPosition = 1500.0;
-        btn.clipsToBounds = YES;
+        btn.clipsToBounds = NO;
+        [self configureShadowOnLayer:btn.layer];
+        btn.highlighted = NO;
         btn.accessibilityLabel = @"Game controls settings";
         btn.accessibilityHint = @"Opens opacity, size, haptics, and layout options";
         [btn addTarget:self action:@selector(menuButtonTapped) forControlEvents:UIControlEventTouchUpInside];
         _menuButton = btn;
     }
 
-    _menuButton.alpha = (_settingsBackdropView != nil) ? 1.0 : 0.88;
+    _menuButton.alpha = _userOpacity;
     _menuButton.hidden = (_settingsBackdropView != nil);
 
     if (_menuButton.superview != view) {
@@ -1933,24 +1955,34 @@ static const CGFloat kDPadHitSlop = 8.0;
         return;
     }
 
-    CGFloat btnSize = 44.0;
+    CGFloat scale = _activeScale > 0.0 ? _activeScale : 1.0;
+    CGSize pillSize = CGSizeMake(36.0 * scale, 26.0 * scale);
+    CGFloat centerSpacing = 8.0 * scale;
     CGRect menuSafe = !CGRectIsEmpty(_clampedArea) ? _clampedArea : UIEdgeInsetsInsetRect(bounds, view.safeAreaInsets);
     CGPoint pos;
     if (_groupVisible[OSCGroupCenterBar]) {
-        pos = CGPointMake(CGRectGetMaxX(_groupFrames[OSCGroupCenterBar]) + 10.0 + btnSize * 0.5,
+        pos = CGPointMake(CGRectGetMaxX(_groupFrames[OSCGroupCenterBar]) + centerSpacing + pillSize.width * 0.5,
                           CGRectGetMidY(_groupFrames[OSCGroupCenterBar]));
     } else {
-        pos = CGPointMake(CGRectGetMidX(menuSafe), CGRectGetMinY(menuSafe) + btnSize * 0.5 + 10.0);
+        pos = CGPointMake(CGRectGetMidX(menuSafe), CGRectGetMinY(menuSafe) + pillSize.height * 0.5 + 8.0);
     }
 
-    CGFloat minX = CGRectGetMinX(menuSafe) + btnSize * 0.5 + 6.0;
-    CGFloat maxX = CGRectGetMaxX(menuSafe) - btnSize * 0.5 - 6.0;
-    CGFloat minY = CGRectGetMinY(menuSafe) + btnSize * 0.5 + 6.0;
-    CGFloat maxY = CGRectGetMaxY(menuSafe) - btnSize * 0.5 - 6.0;
+    CGFloat minX = CGRectGetMinX(menuSafe) + pillSize.width * 0.5 + 6.0;
+    CGFloat maxX = CGRectGetMaxX(menuSafe) - pillSize.width * 0.5 - 6.0;
+    CGFloat minY = CGRectGetMinY(menuSafe) + pillSize.height * 0.5 + 6.0;
+    CGFloat maxY = CGRectGetMaxY(menuSafe) - pillSize.height * 0.5 - 6.0;
     if (minX <= maxX) pos.x = fmin(fmax(pos.x, minX), maxX);
     if (minY <= maxY) pos.y = fmin(fmax(pos.y, minY), maxY);
 
-    _menuButton.bounds = CGRectMake(0, 0, btnSize, btnSize);
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:MAX(11.0, 13.0 * scale)
+                                                                                         weight:UIImageSymbolWeightMedium];
+    UIImage *gear = [[UIImage systemImageNamed:@"gearshape" withConfiguration:symCfg]
+                     imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    [_menuButton setImage:gear forState:UIControlStateNormal];
+
+    _menuButton.layer.cornerRadius = pillSize.height * 0.42;
+    _menuButton.transform = CGAffineTransformIdentity;
+    _menuButton.bounds = CGRectMake(0, 0, pillSize.width, pillSize.height);
     _menuButton.center = pos;
 }
 
@@ -2192,7 +2224,6 @@ static const CGFloat kDPadHitSlop = 8.0;
     [scrollView setContentOffset:CGPointZero animated:NO];
     _settingsBackdropView = backdrop;
     _settingsCardView = card;
-    _menuButton.alpha = 1.0;
     _menuButton.hidden = YES;
     [self notifyOverlayPresented:YES];
 }
@@ -2289,8 +2320,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _scaleValueLabel = nil;
     _hapticsSwitch = nil;
     _settingsActionRow = nil;
-    _menuButton.alpha = 0.88;
-    _menuButton.hidden = NO;
+    [self updateMenuButtonVisibility];
     if (wasPresented) {
         [self notifyOverlayPresented:NO];
     }
@@ -2305,6 +2335,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     [CATransaction setDisableActions:YES];
     _containerLayer.opacity = _userOpacity;
     [CATransaction commit];
+    _menuButton.alpha = _userOpacity;
     [self savePreferences];
 }
 
@@ -2347,6 +2378,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     [CATransaction setDisableActions:YES];
     _containerLayer.opacity = _userOpacity;
     [CATransaction commit];
+    _menuButton.alpha = _userOpacity;
     [self updateLayout];
 }
 
@@ -2525,6 +2557,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     [CATransaction setDisableActions:YES];
     _containerLayer.opacity = _userOpacity;
     [CATransaction commit];
+    _menuButton.alpha = _userOpacity;
     [self updateLayout];
 }
 
