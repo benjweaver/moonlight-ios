@@ -13,6 +13,10 @@
 // (the callbacks) and the render view weakly.
 @interface StreamManager : NSOperation
 
+// Skips the redundant /serverinfo query when reconnecting an active session (rotation/resize),
+// falling back cleanly to the full handshake if fast resume fails.
+@property (nonatomic, assign) BOOL fastReconnect;
+
 - (id) initWithConfig:(StreamConfiguration*)config renderView:(UIView*)view connectionCallbacks:(id<ConnectionCallbacks>)callback;
 
 // Stops the stream for good, from any thread: stops its connection if it has one, and otherwise

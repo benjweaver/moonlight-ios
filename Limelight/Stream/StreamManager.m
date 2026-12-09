@@ -170,6 +170,26 @@ static dispatch_group_t sLaunchRequestsInFlight;
     HttpManager* hMan = [[HttpManager alloc] initWithAddress:_config.host httpsPort:_config.httpsPort
                                                      serverCert:_config.serverCert];
 
+    if (_fastReconnect && _config.appVersion.length > 0 && _config.serverCert != nil && _config.httpsPort > 0) {
+        NSString* fastSessionUrl = nil;
+        BOOL stopped = NO;
+        if ([self tryFastResume:hMan receiveSessionUrl:&fastSessionUrl stopped:&stopped]) {
+            if ([self stopRequested]) {
+                [self endLaunch];
+                return;
+            }
+            _config.rtspSessionUrl = fastSessionUrl;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self makeConnection];
+            });
+            return;
+        }
+        if (stopped) {
+            return;
+        }
+        Log(LOG_I, @"Fast reconnect resume skipped/rejected by host; falling back to full serverinfo handshake");
+    }
+
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
     if (![self executeRequest:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
                                                 fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]
@@ -346,6 +366,24 @@ static dispatch_group_t sLaunchRequestsInFlight;
     }
 
     *sessionUrl = [resumeResp getStringTag:@"sessionUrl0"];
+    return TRUE;
+}
+
+- (BOOL) tryFastResume:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl stopped:(BOOL*)stopped {
+    HttpResponse* resumeResp = [[HttpResponse alloc] init];
+    if (![self executeRequest:[HttpRequest requestForResponse:resumeResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"resume" config:_config]]
+                  withManager:hMan launch:YES]) {
+        [self endLaunch];
+        *stopped = YES;
+        return FALSE;
+    }
+    NSString* resume = [resumeResp getStringTag:@"resume"];
+    if (![resumeResp isStatusOk] || resume == NULL || [resume isEqualToString:@"0"]) {
+        *stopped = NO;
+        return FALSE;
+    }
+    *sessionUrl = [resumeResp getStringTag:@"sessionUrl0"];
+    *stopped = NO;
     return TRUE;
 }
 

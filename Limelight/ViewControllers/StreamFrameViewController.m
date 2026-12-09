@@ -146,6 +146,13 @@
     NSDate *_backgroundEnteredAt;
     UIBackgroundTaskIdentifier _backgroundTaskId;
     BOOL _quittingApp;
+    BOOL _inSizeTransition;
+    BOOL _pendingRotationReconnect;
+    BOOL _hostKeyLayoutDirty;
+    CGRect _lastHostKeyBounds;
+    UIEdgeInsets _lastHostKeySafeArea;
+    UIInterfaceOrientation _lastHostKeyOrientation;
+    CGRect _lastHostKeyPictureArea;
 #endif
 }
 
@@ -493,7 +500,8 @@
 
 // How long the picture's area has to keep its size before a stream at Automatic resolution
 // reconnects at the new size
-#define RESIZE_SETTLE_TIME 0.7
+#define RESIZE_SETTLE_TIME 0.35
+#define ROTATION_SETTLE_TIME 0.05
 
 static const char HostKeyCodeKey = 0;
 static const char HostKeyModifiersKey = 0;
@@ -577,7 +585,6 @@ static NSInteger HostKeysFitting(CGFloat length) {
     // The stream view also does this when its bounds change; this covers a layer added since
     [_streamView layoutVideoLayers];
     [self layoutHostKeys];
-    [self layoutOnScreenControlsArea];
     [self layoutOverlays];
 }
 
@@ -972,28 +979,61 @@ static NSInteger HostKeysFitting(CGFloat length) {
     return [UIMenu menuWithTitle:@"Host Keys" children:sections];
 }
 
-- (void)refreshHostKeyMenus {
+- (UIMenu*)contextMenuForHostKey:(UIButton*)key {
+    if (key == _gameControlsKey) {
+        return [self gameControlsHostKeyMenu];
+    }
+    if (key == _touchModeKey) {
+        return [self touchModeHostKeyMenu];
+    }
+    if (key == _rotationLockKey) {
+        return [self rotationLockHostKeyMenu];
+    }
+    if (key == _pasteHostKey) {
+        return [self pasteHostKeyMenu];
+    }
+    return [self hostKeysPlacementMenu];
+}
+
+- (void)installDeferredMenusOnHostKeys {
     if (_hostKeys == nil) {
         return;
     }
-    UIMenu* genericMenu = [self hostKeysPlacementMenu];
+    __weak StreamFrameViewController* weakSelf = self;
     for (UIButton* key in _hostKeys) {
+        NSString* title = @"Host Keys";
         if (key == _gameControlsKey) {
-            key.menu = [self gameControlsHostKeyMenu];
+            title = @"Game Controls";
         }
         else if (key == _touchModeKey) {
-            key.menu = [self touchModeHostKeyMenu];
+            title = @"Touch Mode";
         }
         else if (key == _rotationLockKey) {
-            key.menu = [self rotationLockHostKeyMenu];
+            title = @"Rotation";
         }
         else if (key == _pasteHostKey) {
-            key.menu = [self pasteHostKeyMenu];
+            title = @"Paste";
         }
-        else {
-            key.menu = genericMenu;
-        }
+        __weak UIButton* weakKey = key;
+        UIDeferredMenuElement* element = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement*>*)) {
+            StreamFrameViewController* strongSelf = weakSelf;
+            UIButton* strongKey = weakKey;
+            if (strongSelf == nil || strongKey == nil) {
+                completion(@[]);
+                return;
+            }
+            UIMenu* built = [strongSelf contextMenuForHostKey:strongKey];
+            completion(built != nil ? built.children : @[]);
+        }];
+        key.menu = [UIMenu menuWithTitle:title children:@[element]];
     }
+    _lastTouchModeKeyHidden = _touchModeKey.hidden;
+    _lastGameControlsKeyHidden = _gameControlsKey.hidden;
+    _lastZoomedForMenus = (_scrollView != nil && _scrollView.zoomScale > 1.02);
+}
+
+// Deferred uncached providers compute fresh menus when opened; keep this method for callers
+- (void)refreshHostKeyMenus {
     _lastTouchModeKeyHidden = _touchModeKey.hidden;
     _lastGameControlsKeyHidden = _gameControlsKey.hidden;
     _lastZoomedForMenus = (_scrollView != nil && _scrollView.zoomScale > 1.02);
@@ -1001,7 +1041,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // The picture takes or gives back the keys' bar, and the keys move
 - (void)hostKeysPlacementChanged {
-    [self refreshHostKeyMenus];
+    _hostKeyLayoutDirty = YES;
     [self.view setNeedsLayout];
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
@@ -1296,6 +1336,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _gameControlsKey = nil;
     _rotationLockKey = nil;
     _pasteHostKey = nil;
+    _hostKeyLayoutDirty = YES;
     [self addHostKeys];
     [self.view setNeedsLayout];
     [self.view layoutIfNeeded];
@@ -1355,7 +1396,8 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 
     _hostKeys = [keys copy];
-    [self refreshHostKeyMenus];
+    _hostKeyLayoutDirty = YES;
+    [self installDeferredMenusOnHostKeys];
     [self.view setNeedsLayout];
 }
 
@@ -1567,6 +1609,22 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [self layoutOnScreenControlsArea];
         return;
     }
+    CGRect bounds = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+    if (!_hostKeyLayoutDirty &&
+        CGRectEqualToRect(bounds, _lastHostKeyBounds) &&
+        UIEdgeInsetsEqualToEdgeInsets(safe, _lastHostKeySafeArea) &&
+        orientation == _lastHostKeyOrientation &&
+        CGRectEqualToRect(_pictureArea, _lastHostKeyPictureArea)) {
+        return;
+    }
+    _hostKeyLayoutDirty = NO;
+    _lastHostKeyBounds = bounds;
+    _lastHostKeySafeArea = safe;
+    _lastHostKeyOrientation = orientation;
+    _lastHostKeyPictureArea = _pictureArea;
+
     BOOL anyKeyVisible = NO;
     if ([self hostKeysShown]) {
         [self placeShownHostKeys];
@@ -1748,19 +1806,42 @@ static NSInteger HostKeysFitting(CGFloat length) {
 // else lays the screen out again, and the island would land on keys placed for the other side.
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    BOOL orientationFlip = (size.width > size.height) != (self.view.bounds.size.width > self.view.bounds.size.height);
+    _inSizeTransition = YES;
+    _pendingRotationReconnect = orientationFlip;
+    _hostKeyLayoutDirty = YES;
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
         [self layoutStreamScreen];
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        self->_inSizeTransition = NO;
+        self->_hostKeyLayoutDirty = YES;
         [self layoutStreamScreen];
+        if (self->_pendingRotationReconnect) {
+            self->_pendingRotationReconnect = NO;
+            if (self->_streamConfig.automaticResolution || self->_displayMovePending) {
+                [self scheduleResizeCheckAfter:ROTATION_SETTLE_TIME];
+            }
+        }
     }];
 }
 
 // The same, in case the system turns the screen without a size transition
 - (void)deviceOrientationChanged:(NSNotification*)notification {
+    if (!UIDeviceOrientationIsValidInterfaceOrientation(UIDevice.currentDevice.orientation)) {
+        return;
+    }
+    UIInterfaceOrientation beforeOrientation = self.view.window.windowScene.interfaceOrientation;
     [self layoutHostKeys];
+    __weak StreamFrameViewController* weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!self->_tornDown) {
-            [self layoutHostKeys];
+        StreamFrameViewController* strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf->_tornDown) {
+            return;
+        }
+        UIInterfaceOrientation currentOrientation = strongSelf.view.window.windowScene.interfaceOrientation;
+        if (currentOrientation != beforeOrientation || currentOrientation != strongSelf->_lastHostKeyOrientation) {
+            strongSelf->_hostKeyLayoutDirty = YES;
+            [strongSelf layoutHostKeys];
         }
     });
 }
@@ -2057,14 +2138,23 @@ static NSInteger HostKeysFitting(CGFloat length) {
     if (!_streamConfig.automaticResolution && !_displayMovePending) {
         return;
     }
+    if (_inSizeTransition) {
+        return;
+    }
     [self scheduleResizeCheck];
 }
 
 - (void)scheduleResizeCheck {
+    [self scheduleResizeCheckAfter:RESIZE_SETTLE_TIME];
+}
+
+- (void)scheduleResizeCheckAfter:(NSTimeInterval)delay {
     NSUInteger generation = ++_resizeGeneration;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(RESIZE_SETTLE_TIME * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (generation == self->_resizeGeneration) {
-            [self reconnectIfSizeChanged];
+    __weak StreamFrameViewController* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        StreamFrameViewController* strongSelf = weakSelf;
+        if (strongSelf != nil && generation == strongSelf->_resizeGeneration) {
+            [strongSelf reconnectIfSizeChanged];
         }
     });
 }
@@ -2206,8 +2296,10 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 #endif
 
+    [Connection beginReconnectAudioReuse];
     StreamManager* previous = _streamMan;
     StreamManager* next = [[StreamManager alloc] initWithConfig:self.streamConfig renderView:_streamView connectionCallbacks:self];
+    next.fastReconnect = (_streamConfig.appVersion.length > 0 && _streamConfig.hostPlatform.length > 0);
     _streamMan = next;
     // Start the new stream once the old one is fully down, so the host never sees two at once
     [previous stopStreamWithCompletion:^{
@@ -2234,6 +2326,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // The new picture is up, or the reconnect failed
 - (void)finishReconnect {
+    [Connection endReconnectAudioReuse];
     if (!_reconnecting) {
         return;
     }
@@ -2278,6 +2371,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         _suspendedForBackground = NO;
         [self endBackgroundTaskIfNeeded];
         [Connection setAudioMuted:NO];
+        [Connection endReconnectAudioReuse];
         _keyboardShiftY = 0;
         _scrollView.transform = CGAffineTransformIdentity;
         _resizeGeneration++;

@@ -54,5 +54,7 @@ extern NSString* const ConnectionDidStopNotification;
 +(uint32_t) sessionGeneration;
 +(BOOL) isAudioMuted;
 +(void) setAudioMuted:(BOOL)muted;
++(void) beginReconnectAudioReuse;
++(void) endReconnectAudioReuse;
 
 @end

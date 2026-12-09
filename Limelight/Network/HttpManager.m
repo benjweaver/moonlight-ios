@@ -13,6 +13,7 @@
 #import "ServerInfoResponse.h"
 
 #include <libxml2/libxml/xmlreader.h>
+#include <os/lock.h>
 #include <string.h>
 
 #include <Limelight.h>
@@ -21,6 +22,30 @@
 #define NORMAL_TIMEOUT_SEC 5
 #define LONG_TIMEOUT_SEC 60
 #define EXTRA_LONG_TIMEOUT_SEC 180
+
+static os_unfair_lock sClientCredentialLock = OS_UNFAIR_LOCK_INIT;
+static NSData* sCachedClientP12Data = nil;
+static NSURLCredential* sCachedClientCredential = nil;
+
+// Breaks the strong delegate retain cycle between NSURLSession and HttpManager so the shared
+// session can be invalidated deterministically in HttpManager's dealloc.
+@interface MLHttpSessionDelegateProxy : NSObject <NSURLSessionDelegate>
+@property (nonatomic, weak) id<NSURLSessionDelegate> target;
+@end
+
+@implementation MLHttpSessionDelegateProxy
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
+    id<NSURLSessionDelegate> target = self.target;
+    if (target != nil) {
+        [target URLSession:session didReceiveChallenge:challenge completionHandler:completionHandler];
+    }
+    else {
+        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    }
+}
+@end
 
 @implementation HttpManager {
     NSString* _urlSafeHostName;
@@ -31,6 +56,8 @@
     
     TemporaryHost *_host; // May be nil
     NSString* _baseHTTPSURL;
+    NSURLSession* _urlSession;
+    NSLock* _sessionLock;
 }
 
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
@@ -57,6 +84,7 @@
     _uniqueId = @"0123456789ABCDEF";
     _deviceName = deviceName;
     _serverCert = serverCert;
+    _sessionLock = [[NSLock alloc] init];
     
     NSString* address = [Utils addressPortStringToAddress:hostAddressPortString];
     unsigned short port = [Utils addressPortStringToPort:hostAddressPortString];
@@ -105,6 +133,25 @@
     return YES;
 }
 
+- (void)dealloc {
+    [_urlSession finishTasksAndInvalidate];
+    _urlSession = nil;
+}
+
+- (NSURLSession*) sharedUrlSession {
+    [_sessionLock lock];
+    if (_urlSession == nil) {
+        MLHttpSessionDelegateProxy* proxy = [[MLHttpSessionDelegateProxy alloc] init];
+        proxy.target = self;
+        _urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]
+                                                    delegate:proxy
+                                               delegateQueue:nil];
+    }
+    NSURLSession* session = _urlSession;
+    [_sessionLock unlock];
+    return session;
+}
+
 - (void) executeRequestSynchronously:(HttpRequest*)request {
     // This is a special case to handle failure of HTTPS port fetching
     if (!request.request) {
@@ -121,7 +168,7 @@
     __block dispatch_semaphore_t requestLock = dispatch_semaphore_create(0);
     
     Log(LOG_D, @"Making Request: %@", request);
-    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
+    NSURLSession* urlSession = [self sharedUrlSession];
     [[urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
         
         if (error != NULL) {
@@ -145,7 +192,6 @@
     }] resume];
     
     dispatch_semaphore_wait(requestLock, DISPATCH_TIME_FOREVER);
-    [urlSession invalidateAndCancel];
     
     if (!respError && request.response) {
         [request.response populateWithData:requestResp];
@@ -322,11 +368,24 @@
     return [[NSArray alloc] initWithObjects:(__bridge_transfer id)certificate, nil];
 }
 
-// Returns the identity
-- (SecIdentityRef)getClientCertificate {
-    SecIdentityRef identityApp = nil;
-    CFDataRef p12Data = (__bridge CFDataRef)[CryptoManager readP12FromFile];
+// Returns the cached client TLS credential, importing client.p12 only once per identity change
+- (NSURLCredential*)getClientCredential {
+    NSData* p12NSData = [CryptoManager readP12FromFile];
+    if (p12NSData == nil) {
+        Log(LOG_E, @"Missing client.p12 certificate data");
+        return nil;
+    }
 
+    os_unfair_lock_lock(&sClientCredentialLock);
+    if (sCachedClientCredential != nil && sCachedClientP12Data != nil && [sCachedClientP12Data isEqualToData:p12NSData]) {
+        NSURLCredential* cached = sCachedClientCredential;
+        os_unfair_lock_unlock(&sClientCredentialLock);
+        return cached;
+    }
+    os_unfair_lock_unlock(&sClientCredentialLock);
+
+    SecIdentityRef identityApp = nil;
+    CFDataRef p12Data = (__bridge CFDataRef)p12NSData;
     CFStringRef password = CFSTR("limelight");
     const void *keys[] = { kSecImportExportPassphrase };
     const void *values[] = { password };
@@ -334,19 +393,38 @@
     CFArrayRef items = nil;
     OSStatus securityError = SecPKCS12Import(p12Data, options, &items);
 
-    if (securityError == errSecSuccess) {
-        //Log(LOG_D, @"Success opening p12 certificate. Items: %ld", CFArrayGetCount(items));
+    if (securityError == errSecSuccess && items != nil && CFArrayGetCount(items) > 0) {
         CFDictionaryRef identityDict = CFArrayGetValueAtIndex(items, 0);
         identityApp = (SecIdentityRef)CFRetain(CFDictionaryGetValue(identityDict, kSecImportItemIdentity));
-        CFRelease(items);
     } else {
         Log(LOG_E, @"Error opening Certificate.");
     }
-    
-    CFRelease(options);
-    CFRelease(password);
-    
-    return identityApp;
+
+    if (items != nil) {
+        CFRelease(items);
+    }
+    if (options != nil) {
+        CFRelease(options);
+    }
+
+    if (identityApp == nil) {
+        return nil;
+    }
+
+    NSArray* certArray = [self getCertificate:identityApp];
+    NSURLCredential* credential = [NSURLCredential credentialWithIdentity:identityApp
+                                                             certificates:certArray
+                                                              persistence:NSURLCredentialPersistencePermanent];
+    CFRelease(identityApp);
+
+    if (credential != nil) {
+        os_unfair_lock_lock(&sClientCredentialLock);
+        sCachedClientP12Data = [p12NSData copy];
+        sCachedClientCredential = credential;
+        os_unfair_lock_unlock(&sClientCredentialLock);
+    }
+
+    return credential;
 }
 
 - (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(nonnull void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * __nullable))completionHandler {
@@ -389,11 +467,12 @@
     // Respond to client certificate challenge with our certificate
     else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate])
     {
-        SecIdentityRef identity = [self getClientCertificate];
-        NSArray* certArray = [self getCertificate:identity];
-        NSURLCredential* newCredential = [NSURLCredential credentialWithIdentity:identity certificates:certArray persistence:NSURLCredentialPersistencePermanent];
-        CFRelease(identity);
-        completionHandler(NSURLSessionAuthChallengeUseCredential, newCredential);
+        NSURLCredential* newCredential = [self getClientCredential];
+        if (newCredential != nil) {
+            completionHandler(NSURLSessionAuthChallengeUseCredential, newCredential);
+        } else {
+            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+        }
     }
     else
     {

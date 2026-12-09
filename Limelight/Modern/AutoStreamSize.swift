@@ -55,11 +55,44 @@ final class HostOverridesStore: NSObject {
     static let keyResolution = "resolution"                 // "automatic" | "1080p" | "1440p" | "4k"
     static let keyBitrateKbps = "bitrateKbps"               // Int
 
+    private static let cacheLock = NSLock()
+    private static var cachedRoot: [String: [String: Any]]?
+    private static var cacheObserver: NSObjectProtocol?
+
+    private static func installDefaultsObserverIfNeededLocked() {
+        guard cacheObserver == nil else { return }
+        cacheObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: nil
+        ) { _ in
+            cacheLock.lock()
+            cachedRoot = nil
+            cacheLock.unlock()
+        }
+    }
+
     private static var rootDictionary: [String: [String: Any]] {
         get {
-            (UserDefaults.standard.dictionary(forKey: StreamPreferenceKeys.hostProfileOverrides) as? [String: [String: Any]]) ?? [:]
+            cacheLock.lock()
+            installDefaultsObserverIfNeededLocked()
+            if let cached = cachedRoot {
+                cacheLock.unlock()
+                return cached
+            }
+            cacheLock.unlock()
+
+            let loaded = (UserDefaults.standard.dictionary(forKey: StreamPreferenceKeys.hostProfileOverrides) as? [String: [String: Any]]) ?? [:]
+            cacheLock.lock()
+            cachedRoot = loaded
+            cacheLock.unlock()
+            return loaded
         }
         set {
+            cacheLock.lock()
+            installDefaultsObserverIfNeededLocked()
+            cachedRoot = newValue
+            cacheLock.unlock()
             UserDefaults.standard.set(newValue, forKey: StreamPreferenceKeys.hostProfileOverrides)
         }
     }

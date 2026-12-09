@@ -80,7 +80,9 @@ static SDL_AudioDeviceID audioDevice;
 static OPUS_MULTISTREAM_CONFIGURATION audioConfig;
 static void* audioBuffer;
 static int audioFrameSize;
+static BOOL sAudioSubsystemInitialized = NO;
 static atomic_bool sAudioMuted = NO;
+static atomic_bool sKeepAudioDeviceForReconnect = false;
 
 static void InitializeLibraryState(void)
 {
@@ -158,6 +160,45 @@ static void LetGoOnMain(__strong id<ConnectionCallbacks>* object)
 +(void) setAudioMuted:(BOOL)muted
 {
     atomic_store(&sAudioMuted, muted);
+}
+
+static void CloseAudioDeviceAndSubsystem(void)
+{
+    if (opusDecoder != NULL) {
+        opus_multistream_decoder_destroy(opusDecoder);
+        opusDecoder = NULL;
+    }
+    if (audioDevice != 0) {
+        SDL_CloseAudioDevice(audioDevice);
+        audioDevice = 0;
+    }
+    if (audioBuffer != NULL) {
+        SDL_free(audioBuffer);
+        audioBuffer = NULL;
+    }
+    audioFrameSize = 0;
+    memset(&audioConfig, 0, sizeof(audioConfig));
+    if (sAudioSubsystemInitialized) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        sAudioSubsystemInitialized = NO;
+    }
+}
+
++(void) beginReconnectAudioReuse
+{
+    InitializeLibraryState();
+    atomic_store(&sKeepAudioDeviceForReconnect, true);
+}
+
++(void) endReconnectAudioReuse
+{
+    InitializeLibraryState();
+    atomic_store(&sKeepAudioDeviceForReconnect, false);
+    dispatch_async(sLibraryQueue, ^{
+        if (LibraryOwner() == nil && (audioDevice != 0 || audioBuffer != NULL || sAudioSubsystemInitialized)) {
+            CloseAudioDeviceAndSubsystem();
+        }
+    });
 }
 
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
@@ -402,11 +443,43 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
         Log(LOG_E, @"Invalid audio frame size");
         return -1;
     }
-    
+
+    if (audioDevice != 0 &&
+        audioBuffer != NULL &&
+        audioFrameSize == (int)frameBytes &&
+        audioConfig.sampleRate == opusConfig->sampleRate &&
+        audioConfig.channelCount == opusConfig->channelCount &&
+        audioConfig.samplesPerFrame == opusConfig->samplesPerFrame) {
+        if (opusDecoder != NULL) {
+            opus_multistream_decoder_destroy(opusDecoder);
+            opusDecoder = NULL;
+        }
+        opusDecoder = opus_multistream_decoder_create(opusConfig->sampleRate,
+                                                      opusConfig->channelCount,
+                                                      opusConfig->streams,
+                                                      opusConfig->coupledStreams,
+                                                      opusConfig->mapping,
+                                                      &err);
+        if (opusDecoder == NULL) {
+            Log(LOG_E, @"Failed to recreate Opus decoder on warm audio device");
+            CloseAudioDeviceAndSubsystem();
+            return -1;
+        }
+        audioConfig = *opusConfig;
+        SDL_ClearQueuedAudio(audioDevice);
+        SDL_PauseAudioDevice(audioDevice, 0);
+        return 0;
+    }
+
+    if (audioDevice != 0 || audioBuffer != NULL || sAudioSubsystemInitialized) {
+        CloseAudioDeviceAndSubsystem();
+    }
+
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
         Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
         return -1;
     }
+    sAudioSubsystemInitialized = YES;
         
     SDL_zero(want);
     want.freq = opusConfig->sampleRate;
@@ -417,7 +490,7 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     audioDevice = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (audioDevice == 0) {
         Log(LOG_E, @"Failed to open audio device: %s\n", SDL_GetError());
-        ArCleanup();
+        CloseAudioDeviceAndSubsystem();
         return -1;
     }
     
@@ -426,7 +499,7 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     audioBuffer = SDL_malloc(frameBytes);
     if (audioBuffer == NULL) {
         Log(LOG_E, @"Failed to allocate audio frame buffer");
-        ArCleanup();
+        CloseAudioDeviceAndSubsystem();
         return -1;
     }
     
@@ -438,7 +511,7 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
                                                   &err);
     if (opusDecoder == NULL) {
         Log(LOG_E, @"Failed to create Opus decoder");
-        ArCleanup();
+        CloseAudioDeviceAndSubsystem();
         return -1;
     }
     
@@ -457,21 +530,14 @@ void ArCleanup(void)
         opus_multistream_decoder_destroy(opusDecoder);
         opusDecoder = NULL;
     }
-    
-    if (audioDevice != 0) {
-        SDL_CloseAudioDevice(audioDevice);
-        audioDevice = 0;
+
+    if (atomic_load(&sKeepAudioDeviceForReconnect) && audioDevice != 0 && audioBuffer != NULL) {
+        SDL_PauseAudioDevice(audioDevice, 1);
+        SDL_ClearQueuedAudio(audioDevice);
+        return;
     }
-    
-    if (audioBuffer != NULL) {
-        SDL_free(audioBuffer);
-        audioBuffer = NULL;
-    }
-    
-    audioFrameSize = 0;
-    memset(&audioConfig, 0, sizeof(audioConfig));
-    
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+
+    CloseAudioDeviceAndSubsystem();
 }
 
 void ArDecodeAndPlaySample(char* sampleData, int sampleLength)

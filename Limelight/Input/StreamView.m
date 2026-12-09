@@ -663,8 +663,14 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 }
 
 - (void)layoutVideoLayers {
+    NSTimeInterval animDuration = UIView.inheritedAnimationDuration;
     [CATransaction begin];
-    [CATransaction setDisableActions:YES];
+    if (animDuration > 0) {
+        [CATransaction setDisableActions:NO];
+        [CATransaction setAnimationDuration:animDuration];
+    } else {
+        [CATransaction setDisableActions:YES];
+    }
     for (CALayer* layer in self.layer.sublayers) {
         if (![layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) {
             continue;

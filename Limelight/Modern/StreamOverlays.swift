@@ -81,8 +81,10 @@ final class StreamStatsPanel: UIView {
 
     /// Sizes the panel to its text and puts it at the top of `area`, at the leading corner or centered.
     @objc func place(in area: CGRect, centered: Bool) {
+        let changed = self.area != area || self.centered != centered
         self.area = area
         self.centered = centered
+        guard !isHidden, changed else { return }
         relayout()
     }
 
@@ -208,7 +210,9 @@ final class StreamHintView: UIView {
 
     /// Sizes the capsule to its hint and puts it at the bottom center of `area`.
     @objc func place(in area: CGRect) {
+        let changed = self.area != area
         self.area = area
+        guard alpha > 0, changed else { return }
         relayout()
     }
 
@@ -317,7 +321,9 @@ final class StreamResizeOverlay: UIView {
 
     /// Sizes the card to its text and centers it in `area`.
     @objc func place(in area: CGRect) {
+        let changed = self.area != area
         self.area = area
+        guard alpha > 0, changed else { return }
         relayout()
     }
 
@@ -418,17 +424,20 @@ final class StreamZoomBadge: UIView {
     @objc func update(scale: CGFloat) {
         if scale > 1.02 {
             let formatted = String(format: "%.1f× · %@", scale, String(localized: "Reset"))
-            if label.text != formatted {
+            let textChanged = label.text != formatted
+            if textChanged {
                 label.text = formatted
                 accessibilityLabel = String(format: String(localized: "Zoomed %.1f×, reset zoom"), scale)
-                relayout()
             }
             if !isShowing {
                 isShowing = true
                 isHidden = false
+                relayout()
                 UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
                     self.alpha = 1
                 }
+            } else if textChanged {
+                relayout()
             }
         } else if isShowing || !isHidden || alpha > 0 {
             isShowing = false
@@ -443,7 +452,9 @@ final class StreamZoomBadge: UIView {
     }
 
     @objc func place(in area: CGRect) {
+        let changed = self.area != area
         self.area = area
+        guard !isHidden, changed else { return }
         relayout()
     }
 
