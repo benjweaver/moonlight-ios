@@ -80,6 +80,7 @@ static SDL_AudioDeviceID audioDevice;
 static OPUS_MULTISTREAM_CONFIGURATION audioConfig;
 static void* audioBuffer;
 static int audioFrameSize;
+static atomic_bool sAudioMuted = NO;
 
 static void InitializeLibraryState(void)
 {
@@ -149,9 +150,22 @@ static void LetGoOnMain(__strong id<ConnectionCallbacks>* object)
     return atomic_load(&sSessionGeneration);
 }
 
++(BOOL) isAudioMuted
+{
+    return atomic_load(&sAudioMuted);
+}
+
++(void) setAudioMuted:(BOOL)muted
+{
+    atomic_store(&sAudioMuted, muted);
+}
+
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
     Connection* owner = LibraryOwner();
+    if (owner == nil) {
+        return 0;
+    }
     [owner->_renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate];
     atomic_store(&owner->_activeVideoFormat, videoFormat);
     // Before the renderer starts pulling frames, so not yet touched on the main thread
@@ -165,12 +179,18 @@ int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void*
 
 void DrStart(void)
 {
-    [LibraryOwner()->_renderer start];
+    Connection* owner = LibraryOwner();
+    if (owner != nil) {
+        [owner->_renderer start];
+    }
 }
 
 void DrStop(void)
 {
-    [LibraryOwner()->_renderer stop];
+    Connection* owner = LibraryOwner();
+    if (owner != nil) {
+        [owner->_renderer stop];
+    }
 }
 
 -(BOOL) getVideoStats:(video_stats_t*)stats
@@ -254,18 +274,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 {
     // Called by the renderer on the main thread while the library is running its connection
     Connection* owner = LibraryOwner();
-    if (owner == nil) {
+    if (owner == nil || decodeUnit == NULL) {
         return DR_OK;
     }
     VideoDecoderRenderer* renderer = owner->_renderer;
+    if (renderer == nil) {
+        return DR_NEED_IDR;
+    }
     video_stats_t* currentVideoStats = &owner->_currentVideoStats;
     int offset = 0;
     int ret;
-    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
-    if (data == NULL) {
-        // A frame was lost due to OOM condition
-        return DR_NEED_IDR;
-    }
     
     CFTimeInterval now = CACurrentMediaTime();
     if (!owner->_lastFrameNumber) {
@@ -286,8 +304,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
         }
         
         // Any frame number greater than m_LastFrameNumber + 1 represents a dropped frame
-        currentVideoStats->networkDroppedFrames += decodeUnit->frameNumber - (owner->_lastFrameNumber + 1);
-        currentVideoStats->totalFrames += decodeUnit->frameNumber - (owner->_lastFrameNumber + 1);
+        if (decodeUnit->frameNumber > owner->_lastFrameNumber + 1) {
+            int dropped = decodeUnit->frameNumber - (owner->_lastFrameNumber + 1);
+            currentVideoStats->networkDroppedFrames += dropped;
+            currentVideoStats->totalFrames += dropped;
+        }
         owner->_lastFrameNumber = decodeUnit->frameNumber;
     }
     
@@ -307,28 +328,59 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     currentVideoStats->receivedFrames++;
     currentVideoStats->totalFrames++;
 
+    // Submit parameter set NALUs directly first and compute the exact PICDATA payload size
+    // so we avoid allocating/freeing on CSD errors or empty decode units.
+    size_t totalLength = 0;
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
-        // Submit parameter set NALUs directly since no copy is required by the decoder
         if (entry->bufferType != BUFFER_TYPE_PICDATA) {
             ret = [renderer submitDecodeBuffer:(unsigned char*)entry->data
                                         length:entry->length
                                     bufferType:entry->bufferType
                                      decodeUnit:decodeUnit];
             if (ret != DR_OK) {
-                free(data);
                 return ret;
             }
         }
-        else {
-            memcpy(&data[offset], entry->data, entry->length);
-            offset += entry->length;
+        else if (entry->data != NULL && entry->length > 0) {
+            if ((size_t)entry->length > (size_t)INT_MAX - totalLength) {
+                return DR_NEED_IDR;
+            }
+            totalLength += (size_t)entry->length;
         }
 
         entry = entry->next;
     }
 
-    // This function will take our picture data buffer
+    if (totalLength == 0) {
+        return (decodeUnit->frameType == FRAME_TYPE_IDR) ? DR_OK : DR_NEED_IDR;
+    }
+
+    unsigned char* data = (unsigned char*)malloc(totalLength);
+    if (data == NULL) {
+        // A frame was lost due to OOM condition
+        return DR_NEED_IDR;
+    }
+
+    entry = decodeUnit->bufferList;
+    while (entry != NULL) {
+        if (entry->bufferType == BUFFER_TYPE_PICDATA && entry->data != NULL && entry->length > 0) {
+            if ((size_t)offset + (size_t)entry->length > totalLength) {
+                free(data);
+                return DR_NEED_IDR;
+            }
+            memcpy(&data[offset], entry->data, (size_t)entry->length);
+            offset += entry->length;
+        }
+        entry = entry->next;
+    }
+
+    if (offset <= 0) {
+        free(data);
+        return DR_NEED_IDR;
+    }
+
+    // This function will take ownership of our picture data buffer and free it
     return [renderer submitDecodeBuffer:data
                                  length:offset
                              bufferType:BUFFER_TYPE_PICDATA
@@ -339,6 +391,17 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
 {
     int err;
     SDL_AudioSpec want, have;
+    
+    if (opusConfig == NULL || opusConfig->sampleRate <= 0 || opusConfig->channelCount <= 0 || opusConfig->samplesPerFrame <= 0) {
+        Log(LOG_E, @"Invalid Opus audio configuration");
+        return -1;
+    }
+
+    size_t frameBytes = (size_t)opusConfig->samplesPerFrame * sizeof(short) * (size_t)opusConfig->channelCount;
+    if (frameBytes == 0 || frameBytes > INT_MAX) {
+        Log(LOG_E, @"Invalid audio frame size");
+        return -1;
+    }
     
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
         Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
@@ -359,8 +422,8 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     }
     
     audioConfig = *opusConfig;
-    audioFrameSize = opusConfig->samplesPerFrame * sizeof(short) * opusConfig->channelCount;
-    audioBuffer = SDL_malloc(audioFrameSize);
+    audioFrameSize = (int)frameBytes;
+    audioBuffer = SDL_malloc(frameBytes);
     if (audioBuffer == NULL) {
         Log(LOG_E, @"Failed to allocate audio frame buffer");
         ArCleanup();
@@ -405,12 +468,24 @@ void ArCleanup(void)
         audioBuffer = NULL;
     }
     
+    audioFrameSize = 0;
+    memset(&audioConfig, 0, sizeof(audioConfig));
+    
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
     int decodeLen;
+    
+    if (opusDecoder == NULL || audioBuffer == NULL || audioDevice == 0 ||
+        audioFrameSize <= 0 || audioConfig.samplesPerFrame <= 0 || audioConfig.channelCount <= 0) {
+        return;
+    }
+    
+    if (sampleData == NULL && sampleLength > 0) {
+        return;
+    }
     
     // Don't queue if there's already more than 30 ms of audio data waiting
     // in Moonlight's audio queue.
@@ -421,15 +496,29 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     decodeLen = opus_multistream_decode(opusDecoder, (unsigned char *)sampleData, sampleLength,
                                         (short*)audioBuffer, audioConfig.samplesPerFrame, 0);
     if (decodeLen > 0) {
+        if (decodeLen > audioConfig.samplesPerFrame) {
+            decodeLen = audioConfig.samplesPerFrame;
+        }
+        size_t decodedBytes = (size_t)decodeLen * (size_t)audioConfig.channelCount * sizeof(short);
+        if (atomic_load(&sAudioMuted)) {
+            memset(audioBuffer, 0, decodedBytes);
+        }
         // Provide backpressure on the queue to ensure too many frames don't build up
-        // in SDL's audio queue.
-        while (SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > 10) {
+        // in SDL's audio queue, bounded so audio unit suspension/stalls cannot hang this thread.
+        const int kMaxBackpressureRetries = 50;
+        int retries = 0;
+        while ((SDL_GetQueuedAudioSize(audioDevice) / (Uint32)audioFrameSize) > 10) {
+            Connection* owner = LibraryOwner();
+            if (owner == nil || atomic_load(&owner->_stopRequested) || retries >= kMaxBackpressureRetries) {
+                return;
+            }
             SDL_Delay(1);
+            retries++;
         }
         
         if (SDL_QueueAudio(audioDevice,
                            audioBuffer,
-                           sizeof(short) * decodeLen * audioConfig.channelCount) < 0) {
+                           (Uint32)decodedBytes) < 0) {
             Log(LOG_E, @"Failed to queue audio sample: %s\n", SDL_GetError());
         }
     }
@@ -506,7 +595,9 @@ void ClConnectionStatusUpdate(int status)
 void ClSetHdrMode(bool enabled)
 {
     Connection* owner = LibraryOwner();
-    [owner->_renderer setHdrMode:enabled];
+    if (owner != nil) {
+        [owner->_renderer setHdrMode:enabled];
+    }
     id<ConnectionCallbacks> listener = ActiveListener();
     [listener setHdrMode:enabled];
     LetGoOnMain(&listener);
@@ -670,20 +761,24 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     atomic_init(&_activeVideoFormat, 0);
     
     NSString *rawAddress = [Utils addressPortStringToAddress:config.host];
+    const char *hostCStr = [rawAddress cStringUsingEncoding:NSUTF8StringEncoding];
     strncpy(_hostString,
-            [rawAddress cStringUsingEncoding:NSUTF8StringEncoding],
+            hostCStr != NULL ? hostCStr : "",
             sizeof(_hostString) - 1);
+    const char *appVerCStr = [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding];
     strncpy(_appVersionString,
-            [config.appVersion cStringUsingEncoding:NSUTF8StringEncoding],
+            appVerCStr != NULL ? appVerCStr : "",
             sizeof(_appVersionString) - 1);
     if (config.gfeVersion != nil) {
+        const char *gfeVerCStr = [config.gfeVersion cStringUsingEncoding:NSUTF8StringEncoding];
         strncpy(_gfeVersionString,
-                [config.gfeVersion cStringUsingEncoding:NSUTF8StringEncoding],
+                gfeVerCStr != NULL ? gfeVerCStr : "",
                 sizeof(_gfeVersionString) - 1);
     }
     if (config.rtspSessionUrl != nil) {
+        const char *rtspCStr = [config.rtspSessionUrl cStringUsingEncoding:NSUTF8StringEncoding];
         strncpy(_rtspSessionUrl,
-                [config.rtspSessionUrl cStringUsingEncoding:NSUTF8StringEncoding],
+                rtspCStr != NULL ? rtspCStr : "",
                 sizeof(_rtspSessionUrl) - 1);
     }
 

@@ -13,6 +13,9 @@
 #import "StreamManager.h"
 #import "ControllerSupport.h"
 #import "DataManager.h"
+#import "HttpManager.h"
+#import "HttpResponse.h"
+#import "Connection.h"
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -122,7 +125,6 @@
     StreamView *_streamView;
     UIScrollView *_scrollView;
     BOOL _userIsInteracting;
-    CGSize _keyboardSize;
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
@@ -132,9 +134,39 @@
     UIButton *_touchModeKey;
     UIButton *_gameControlsKey;
     UIButton *_rotationLockKey; // Keeps the stream on its side however the device is held
+    UIButton *_pasteHostKey;
     BOOL _lastTouchModeKeyHidden;
     BOOL _lastGameControlsKeyHidden;
+    StreamZoomBadge *_zoomBadge;
+    BOOL _zoomPanOverride;
+    BOOL _suppressZoomOverrideReset;
+    BOOL _lastZoomedForMenus;
+    CGFloat _keyboardShiftY;
+    BOOL _suspendedForBackground;
+    NSDate *_backgroundEnteredAt;
+    UIBackgroundTaskIdentifier _backgroundTaskId;
+    BOOL _quittingApp;
 #endif
+}
+
+- (instancetype)initWithNibName:(NSString *)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil {
+    self = [super initWithNibName:nibNameOrNil bundle:nibBundleOrNil];
+    if (self) {
+#if !TARGET_OS_TV
+        _backgroundTaskId = UIBackgroundTaskInvalid;
+#endif
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    self = [super initWithCoder:coder];
+    if (self) {
+#if !TARGET_OS_TV
+        _backgroundTaskId = UIBackgroundTaskInvalid;
+#endif
+    }
+    return self;
 }
 
 - (void)viewDidAppear:(BOOL)animated
@@ -203,6 +235,7 @@
     
     [UIApplication sharedApplication].idleTimerDisabled = YES;
 #if !TARGET_OS_TV
+    _backgroundTaskId = UIBackgroundTaskInvalid;
     // To know how the device is held when the stream ends (handBackOrientation)
     [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
     _watchingDeviceOrientation = YES;
@@ -336,44 +369,42 @@
                                                  name: UIApplicationDidEnterBackgroundNotification
                                                object: nil];
 
-#if 0
-    // FIXME: This doesn't work reliably on iPad for some reason. Showing and hiding the keyboard
-    // several times in a row will not correctly restore the state of the UIScrollView.
-    [[NSNotificationCenter defaultCenter] addObserver: self
-                                             selector: @selector(keyboardWillShow:)
-                                                 name: UIKeyboardWillShowNotification
-                                               object: nil];
-    
-    [[NSNotificationCenter defaultCenter] addObserver: self
-                                             selector: @selector(keyboardWillHide:)
-                                                 name: UIKeyboardWillHideNotification
-                                               object: nil];
-#endif
-    
-    // Only enable scroll and zoom in absolute touch mode
-    if (_settings.absoluteTouchMode) {
-        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
 #if !TARGET_OS_TV
-        // Two fingers scroll the host (see AbsoluteTouchHandler), so panning the zoomed view takes three
-        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:3];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillChangeFrame:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillHide:)
+                                                 name:UIKeyboardWillHideNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(rebuildHostKeys)
+                                                 name:HostOverridesStore.hostKeysChangedNotification
+                                               object:nil];
+
+    _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    // Two fingers scroll the host (see AbsoluteTouchHandler), so panning the zoomed view takes three
+    // (or two while zoomed via _zoomPanOverride)
+    [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:_zoomPanOverride ? 2 : 3];
+    // The stream screen keeps the picture clear of the safe area itself. Left to adjust, the
+    // scroll view would add the insets it had when it was made (upright, before the screen
+    // turned) to its content and push the picture off its area.
+    _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [_scrollView setShowsHorizontalScrollIndicator:NO];
+    [_scrollView setShowsVerticalScrollIndicator:NO];
+    [_scrollView setDelegate:self];
+    [_scrollView setMinimumZoomScale:1.0f];
+    [_scrollView setMaximumZoomScale:10.0f];
+    _scrollView.bouncesZoom = NO;
+    
+    [_scrollView addSubview:_streamView];
+    [self.view addSubview:_scrollView];
+    [self updateScrollGestures];
+#else
+    // Add StreamView directly on tvOS
+    [self.view addSubview:_streamView];
 #endif
-        // The stream screen keeps the picture clear of the safe area itself. Left to adjust, the
-        // scroll view would add the insets it had when it was made (upright, before the screen
-        // turned) to its content and push the picture off its area.
-        _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-        [_scrollView setShowsHorizontalScrollIndicator:NO];
-        [_scrollView setShowsVerticalScrollIndicator:NO];
-        [_scrollView setDelegate:self];
-        [_scrollView setMaximumZoomScale:10.0f];
-        
-        // Add StreamView inside a UIScrollView for absolute mode
-        [_scrollView addSubview:_streamView];
-        [self.view addSubview:_scrollView];
-    }
-    else {
-        // Add StreamView directly in relative mode
-        [self.view addSubview:_streamView];
-    }
     
 #if TARGET_OS_TV
     [self.view addSubview:_stageLabel];
@@ -383,6 +414,12 @@
     // Above the picture, below the host keys and the card
     _statsPanel = [[StreamStatsPanel alloc] initWithFrame:CGRectZero];
     [self.view addSubview:_statsPanel];
+    _zoomBadge = [[StreamZoomBadge alloc] initWithFrame:CGRectZero];
+    __weak StreamFrameViewController* weakSelf = self;
+    _zoomBadge.onReset = ^{
+        [weakSelf resetZoom];
+    };
+    [self.view addSubview:_zoomBadge];
     _hintView = [[StreamHintView alloc] initWithFrame:CGRectZero];
     [self.view addSubview:_hintView];
     [self showStatusCard];
@@ -461,10 +498,15 @@
 static const char HostKeyCodeKey = 0;
 static const char HostKeyModifiersKey = 0;
 static const char HostKeySideKey = 0;
+static const char HostKeyGroupKey = 0;
 
 // How many keys fit in a line this long
 static NSInteger HostKeysFitting(CGFloat length) {
     return length < HOST_KEY_SIZE ? 0 : (NSInteger)floor((length + HOST_KEY_GAP) / HOST_KEY_PITCH);
+}
+
+- (BOOL)isMacHost {
+    return _streamConfig.hostPlatform != nil && [_streamConfig.hostPlatform caseInsensitiveCompare:@"macos"] == NSOrderedSame;
 }
 
 - (BOOL)hostHasKeys {
@@ -473,15 +515,17 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // The host has keys and they aren't hidden
 - (BOOL)hostKeysShown {
-    return [AutoStreamSize showsHostKeysWithHostPlatform:_streamConfig.hostPlatform];
+    return [AutoStreamSize showsHostKeysWithHostPlatform:_streamConfig.hostPlatform
+                                                hostUUID:_streamConfig.hostUUID];
 }
 
 // How far the picture stays in from each edge: clear of the Dynamic Island, and of a bar kept
 // for the keys. The Automatic stream size comes from the same insets, so the two agree.
 - (UIEdgeInsets)pictureInsets {
     return [AutoStreamSize pictureInsetsWithViewSize:self.view.bounds.size
-                                             safeArea:self.view.safeAreaInsets
-                                         hostPlatform:_streamConfig.hostPlatform];
+                                            safeArea:self.view.safeAreaInsets
+                                        hostPlatform:_streamConfig.hostPlatform
+                                            hostUUID:_streamConfig.hostUUID];
 }
 
 // Where the picture itself is, inside its area, without any zoom
@@ -506,9 +550,19 @@ static NSInteger HostKeysFitting(CGFloat length) {
         if (_scrollView != nil) {
             // A zoom can't carry over to a different size
             if (_scrollView.zoomScale != 1.0) {
+                _zoomPanOverride = NO;
+                _suppressZoomOverrideReset = NO;
                 [_scrollView setZoomScale:1.0 animated:NO];
+                [_zoomBadge updateWithScale:1.0];
+                [self updateScrollGestures];
+            }
+            if (!CGAffineTransformIsIdentity(_scrollView.transform)) {
+                _scrollView.transform = CGAffineTransformIdentity;
             }
             _scrollView.frame = area;
+            if (_keyboardShiftY > 0) {
+                _scrollView.transform = CGAffineTransformMakeTranslation(0, -_keyboardShiftY);
+            }
             _streamView.frame = CGRectMake(0, 0, area.size.width, area.size.height);
             _scrollView.contentSize = area.size;
             _scrollView.contentOffset = CGPointZero;
@@ -551,8 +605,26 @@ static NSInteger HostKeysFitting(CGFloat length) {
     return @"In the Black Bars";
 }
 
+- (void)updateHostOverrideIfPresentForKey:(NSString*)key value:(id)value {
+    NSString* hostUUID = _streamConfig.hostUUID;
+    if (hostUUID.length == 0 || key.length == 0 || value == nil) {
+        return;
+    }
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    NSDictionary* all = [defaults dictionaryForKey:StreamPreferenceKeys.hostProfileOverrides];
+    NSDictionary* hostDict = [all[hostUUID] isKindOfClass:[NSDictionary class]] ? all[hostUUID] : nil;
+    if (hostDict == nil || hostDict[key] == nil) {
+        return;
+    }
+    NSMutableDictionary* mutableAll = [all mutableCopy];
+    NSMutableDictionary* mutableHost = [hostDict mutableCopy];
+    mutableHost[key] = value;
+    mutableAll[hostUUID] = mutableHost;
+    [defaults setObject:mutableAll forKey:StreamPreferenceKeys.hostProfileOverrides];
+}
+
 - (UIMenu*)hostKeysPlacementActionsMenu {
-    NSString* current = [AutoStreamSize hostKeysPlacement];
+    NSString* current = [AutoStreamSize hostKeysPlacementWithHostUUID:_streamConfig.hostUUID];
     __weak StreamFrameViewController* weakSelf = self;
     NSMutableArray<UIAction*>* choices = [NSMutableArray array];
     NSArray<NSArray<NSString*>*>* options = @[
@@ -565,6 +637,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         UIAction* action = [UIAction actionWithTitle:option[1] image:[UIImage systemImageNamed:option[2]] identifier:nil
                                              handler:^(UIAction* chosen) {
             [[NSUserDefaults standardUserDefaults] setObject:option[0] forKey:StreamPreferenceKeys.hostKeysPlacement];
+            [weakSelf updateHostOverrideIfPresentForKey:@"hostKeysPlacement" value:option[0]];
             [weakSelf hostKeysPlacementChanged];
         }];
         action.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -592,7 +665,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
                                          identifier:nil
                                             options:0
                                            children:@[[self hostKeysPlacementActionsMenu], [self hideHostKeysInlineMenu]]];
-    hostKeysSubmenu.subtitle = [self hostKeysPlacementTitle:[AutoStreamSize hostKeysPlacement]];
+    hostKeysSubmenu.subtitle = [self hostKeysPlacementTitle:[AutoStreamSize hostKeysPlacementWithHostUUID:_streamConfig.hostUUID]];
     return [UIMenu menuWithTitle:@"" image:nil identifier:nil
                           options:UIMenuOptionsDisplayInline children:@[hostKeysSubmenu]];
 }
@@ -657,6 +730,156 @@ static NSInteger HostKeysFitting(CGFloat length) {
                           options:UIMenuOptionsDisplayInline children:@[touchscreen, touchpad]];
 }
 
+- (UIAction*)zoomMenuAction {
+    __weak StreamFrameViewController* weakSelf = self;
+    BOOL isZoomed = _scrollView != nil && _scrollView.zoomScale > 1.02;
+    if (isZoomed) {
+        return [UIAction actionWithTitle:@"Reset Zoom"
+                                   image:[UIImage systemImageNamed:@"minus.magnifyingglass"]
+                              identifier:nil
+                                 handler:^(UIAction* chosen) {
+            [weakSelf resetZoom];
+        }];
+    }
+    return [UIAction actionWithTitle:@"Zoom 2×"
+                               image:[UIImage systemImageNamed:@"plus.magnifyingglass"]
+                          identifier:nil
+                             handler:^(UIAction* chosen) {
+        StreamFrameViewController* strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        CGPoint centerPoint = CGPointMake(CGRectGetMidX(strongSelf->_pictureArea), CGRectGetMidY(strongSelf->_pictureArea));
+        if ([strongSelf->_streamView hasLastDirectTouchPoint]) {
+            centerPoint = [strongSelf.view convertPoint:[strongSelf->_streamView lastDirectTouchPoint] fromView:strongSelf->_streamView];
+        }
+        [strongSelf zoomToScale:2.0 centeredAtViewPoint:centerPoint];
+    }];
+}
+
+- (UIMenu*)sessionSubmenu {
+    __weak StreamFrameViewController* weakSelf = self;
+    BOOL isMac = [self isMacHost];
+
+    UIAction* pasteAction = [UIAction actionWithTitle:@"Paste from Device"
+                                                image:[UIImage systemImageNamed:@"doc.on.clipboard"]
+                                           identifier:nil
+                                              handler:^(UIAction* chosen) {
+        [weakSelf pasteFromDeviceClipboardPressed];
+    }];
+
+    NSArray<HostKeySpec*>* macroSpecs = [HostKeyCatalog macroKeysForMac:isMac];
+    NSMutableArray<UIAction*>* macroActions = [NSMutableArray arrayWithCapacity:macroSpecs.count];
+    for (HostKeySpec* spec in macroSpecs) {
+        UIAction* macro = [UIAction actionWithTitle:spec.label
+                                              image:[UIImage systemImageNamed:spec.symbol]
+                                         identifier:nil
+                                            handler:^(UIAction* chosen) {
+            [weakSelf sendHostShortcut:spec.vkCode modifiers:spec.modifiers];
+        }];
+        if (spec.shortcutSummary.length > 0) {
+            macro.subtitle = spec.shortcutSummary;
+        }
+        [macroActions addObject:macro];
+    }
+    UIMenu* macrosMenu = [UIMenu menuWithTitle:@"Macros & Power"
+                                         image:[UIImage systemImageNamed:@"bolt.horizontal"]
+                                    identifier:nil
+                                       options:0
+                                      children:macroActions];
+    UIMenu* inputSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                         options:UIMenuOptionsDisplayInline
+                                        children:@[pasteAction, macrosMenu]];
+
+    UIAction* zoomAction = [self zoomMenuAction];
+    BOOL muted = [Connection isAudioMuted];
+    UIAction* muteAction = [UIAction actionWithTitle:(muted ? @"Unmute Audio" : @"Mute Audio")
+                                               image:[UIImage systemImageNamed:(muted ? @"speaker.wave.2" : @"speaker.slash")]
+                                          identifier:nil
+                                             handler:^(UIAction* chosen) {
+        BOOL nextMuted = ![Connection isAudioMuted];
+        [Connection setAudioMuted:nextMuted];
+        [weakSelf refreshHostKeyMenus];
+        [weakSelf showHints:@[nextMuted ? @"Stream audio muted" : @"Stream audio unmuted"]
+                    symbols:@[nextMuted ? @"speaker.slash" : @"speaker.wave.2"]];
+    }];
+    BOOL statsOn = _statsUpdateTimer != nil;
+    UIAction* statsAction = [UIAction actionWithTitle:(statsOn ? @"Hide Stats" : @"Show Stats")
+                                                image:[UIImage systemImageNamed:@"chart.bar"]
+                                           identifier:nil
+                                              handler:^(UIAction* chosen) {
+        [weakSelf toggleStatsOverlay];
+    }];
+    UIAction* reconnectAction = [UIAction actionWithTitle:@"Reconnect Display"
+                                                    image:[UIImage systemImageNamed:@"arrow.clockwise"]
+                                               identifier:nil
+                                                  handler:^(UIAction* chosen) {
+        [weakSelf reconnectDisplayManually];
+    }];
+    UIMenu* controlsSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                            options:UIMenuOptionsDisplayInline
+                                           children:@[zoomAction, muteAction, statsAction, reconnectAction]];
+
+    UIAction* customizeKeysAction = [UIAction actionWithTitle:@"Customize Host Keys…"
+                                                        image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                                                   identifier:nil
+                                                      handler:^(UIAction* chosen) {
+        [weakSelf presentHostKeysEditor];
+    }];
+    UIMenu* customizeSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                             options:UIMenuOptionsDisplayInline
+                                            children:@[customizeKeysAction]];
+
+    UIAction* disconnectAction = [UIAction actionWithTitle:@"Disconnect"
+                                                     image:[UIImage systemImageNamed:@"xmark.circle"]
+                                                identifier:nil
+                                                   handler:^(UIAction* chosen) {
+        [weakSelf returnToMainFrame];
+    }];
+    UIAction* quitAction = [UIAction actionWithTitle:@"Quit App & Disconnect"
+                                               image:[UIImage systemImageNamed:@"power"]
+                                          identifier:nil
+                                             handler:^(UIAction* chosen) {
+        [weakSelf confirmQuitAppAndDisconnect];
+    }];
+    quitAction.attributes = UIMenuElementAttributesDestructive;
+    UIMenu* exitSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                        options:UIMenuOptionsDisplayInline
+                                       children:@[disconnectAction, quitAction]];
+
+    UIMenu* sessionMenu = [UIMenu menuWithTitle:@"Session"
+                                          image:[UIImage systemImageNamed:@"ellipsis.circle"]
+                                     identifier:nil
+                                        options:0
+                                       children:@[inputSection, controlsSection, customizeSection, exitSection]];
+    return [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                          options:UIMenuOptionsDisplayInline children:@[sessionMenu]];
+}
+
+- (UIMenu*)pasteHostKeyMenu {
+    __weak StreamFrameViewController* weakSelf = self;
+    __weak UIButton* weakPasteKey = _pasteHostKey;
+    UIAction* pasteDevice = [UIAction actionWithTitle:@"Paste from Device"
+                                                image:[UIImage systemImageNamed:@"doc.on.clipboard"]
+                                           identifier:nil
+                                              handler:^(UIAction* chosen) {
+        [weakSelf pasteFromDeviceClipboardPressed];
+    }];
+    UIAction* sendHostPaste = [UIAction actionWithTitle:@"Send Host Paste"
+                                                  image:[UIImage systemImageNamed:@"keyboard"]
+                                             identifier:nil
+                                                handler:^(UIAction* chosen) {
+        if (weakPasteKey != nil) {
+            [weakSelf hostShortcutPressed:weakPasteKey];
+        }
+    }];
+    UIMenu* pasteSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                         options:UIMenuOptionsDisplayInline
+                                        children:@[pasteDevice, sendHostPaste]];
+    return [UIMenu menuWithTitle:@"Paste"
+                        children:@[pasteSection, [self hostKeysPlacementSubmenu], [self sessionSubmenu]]];
+}
+
 - (UIMenu*)gameControlsHostKeyMenu {
     __weak StreamFrameViewController* weakSelf = self;
     OnScreenControlsLevel effectiveLevel = [_streamView getCurrentOscState];
@@ -670,12 +893,14 @@ static NSInteger HostKeysFitting(CGFloat length) {
     UIMenu* toggleSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
                                           options:UIMenuOptionsDisplayInline children:@[toggleOsc]];
     return [UIMenu menuWithTitle:@"Game Controls"
-                        children:@[toggleSection, [self gameControlsLevelsMenu], [self gameControlsActionsMenu], [self hostKeysPlacementSubmenu]]];
+                        children:@[toggleSection, [self gameControlsLevelsMenu], [self gameControlsActionsMenu], [self hostKeysPlacementSubmenu], [self sessionSubmenu]]];
 }
 
 - (UIMenu*)touchModeHostKeyMenu {
+    UIMenu* zoomSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                        options:UIMenuOptionsDisplayInline children:@[[self zoomMenuAction]]];
     return [UIMenu menuWithTitle:@"Touch Mode"
-                        children:@[[self touchModeActionsMenu], [self hostKeysPlacementSubmenu]]];
+                        children:@[[self touchModeActionsMenu], zoomSection, [self hostKeysPlacementSubmenu], [self sessionSubmenu]]];
 }
 
 - (UIMenu*)rotationLockHostKeyMenu {
@@ -710,13 +935,13 @@ static NSInteger HostKeysFitting(CGFloat length) {
         rotationSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
                                         options:UIMenuOptionsDisplayInline children:@[fixedAction]];
     }
-    return [UIMenu menuWithTitle:@"Rotation" children:@[rotationSection, [self hostKeysPlacementSubmenu]]];
+    return [UIMenu menuWithTitle:@"Rotation" children:@[rotationSection, [self hostKeysPlacementSubmenu], [self sessionSubmenu]]];
 }
 
 - (UIMenu*)hostKeysPlacementMenu {
     NSMutableArray<UIMenuElement*>* sections = [NSMutableArray arrayWithObject:[self hostKeysPlacementActionsMenu]];
     NSMutableArray<UIMenuElement*>* hiddenControls = [NSMutableArray array];
-    if (_gameControlsKey != nil && _gameControlsKey.hidden) {
+    if (_gameControlsKey == nil || _gameControlsKey.hidden) {
         OnScreenControlsLevel effectiveLevel = [_streamView getCurrentOscState];
         OnScreenControlsLevel configuredLevel = [_streamView getConfiguredOscLevel];
         BOOL oscActive = effectiveLevel != OnScreenControlsLevelOff;
@@ -728,7 +953,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         gameSubmenu.subtitle = [self oscLevelDisplayName:configuredLevel];
         [hiddenControls addObject:gameSubmenu];
     }
-    if (_touchModeKey != nil && _touchModeKey.hidden) {
+    if (_touchModeKey == nil || _touchModeKey.hidden) {
         BOOL absolute = [_streamView isAbsoluteTouchMode];
         UIMenu* touchSubmenu = [UIMenu menuWithTitle:@"Touch Mode"
                                                image:[UIImage systemImageNamed:(absolute ? TOUCHSCREEN_SYMBOL : TOUCHPAD_SYMBOL)]
@@ -742,6 +967,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
                                           options:UIMenuOptionsDisplayInline children:hiddenControls]];
     }
+    [sections addObject:[self sessionSubmenu]];
     [sections addObject:[self hideHostKeysInlineMenu]];
     return [UIMenu menuWithTitle:@"Host Keys" children:sections];
 }
@@ -761,12 +987,16 @@ static NSInteger HostKeysFitting(CGFloat length) {
         else if (key == _rotationLockKey) {
             key.menu = [self rotationLockHostKeyMenu];
         }
+        else if (key == _pasteHostKey) {
+            key.menu = [self pasteHostKeyMenu];
+        }
         else {
             key.menu = genericMenu;
         }
     }
     _lastTouchModeKeyHidden = _touchModeKey.hidden;
     _lastGameControlsKeyHidden = _gameControlsKey.hidden;
+    _lastZoomedForMenus = (_scrollView != nil && _scrollView.zoomScale > 1.02);
 }
 
 // The picture takes or gives back the keys' bar, and the keys move
@@ -786,6 +1016,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
     Log(LOG_I, @"%@ the host keys", hidden ? @"Hiding" : @"Showing");
     [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:StreamPreferenceKeys.hostKeysHidden];
+    [self updateHostOverrideIfPresentForKey:@"hostKeysVisibility" value:(hidden ? @"hide" : @"show")];
     [self hostKeysPlacementChanged];
     if (hidden) {
         [self showHints:@[@"Tap with four fingers to show the keys"] symbols:@[@"hand.tap"]];
@@ -957,19 +1188,22 @@ static NSInteger HostKeysFitting(CGFloat length) {
                        swipeGestures:saved.swipeGestures];
 }
 
-// Zooming and panning the picture (absolute mode only) take their own touches, so they're off
-// whenever touches go to the host natively, in Touchpad mode, or while on-screen controls are active
+// Zooming and panning the picture (absolute mode only, unless _zoomPanOverride is active)
+// take their own touches, so they're off whenever touches go to the host natively,
+// in Touchpad mode, or while on-screen controls are active
 - (void)updateScrollGestures {
     if (_scrollView == nil) {
         return;
     }
-    BOOL allow = [_streamView isAbsoluteTouchMode]
+    BOOL normalAllow = [_streamView isAbsoluteTouchMode]
         && ![_streamView isNativeTouchActive]
         && [_streamView getCurrentOscState] == OnScreenControlsLevelOff;
+    BOOL allow = normalAllow || _zoomPanOverride;
+    _scrollView.panGestureRecognizer.minimumNumberOfTouches = _zoomPanOverride ? 2 : 3;
     _scrollView.panGestureRecognizer.enabled = allow;
     _scrollView.pinchGestureRecognizer.enabled = allow;
-    _scrollView.delaysContentTouches = allow;
-    if (!allow && _scrollView.zoomScale != 1.0) {
+    _scrollView.delaysContentTouches = _zoomPanOverride ? NO : allow;
+    if (!allow && _scrollView.zoomScale != 1.0 && !_scrollView.isZooming && !_scrollView.isZoomBouncing) {
         [_scrollView setZoomScale:1.0 animated:YES];
     }
 }
@@ -1009,8 +1243,8 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _gameControlsKey.largeContentImage = config.image;
 }
 
-- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers side:(int)side {
-    UIButton* button = [self hostKeyWithSymbol:symbol label:label action:@selector(hostShortcutPressed:) side:side];
+- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label key:(short)key modifiers:(NSArray<NSNumber*>*)modifiers side:(int)side group:(int)group {
+    UIButton* button = [self hostKeyWithSymbol:symbol label:label action:@selector(hostShortcutPressed:) side:side group:group];
     objc_setAssociatedObject(button, &HostKeyCodeKey, @(key), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(button, &HostKeyModifiersKey, modifiers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return button;
@@ -1021,7 +1255,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
                  modifiers:objc_getAssociatedObject(sender, &HostKeyModifiersKey)];
 }
 
-- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action side:(int)side {
+- (UIButton*)hostKeyWithSymbol:(NSString*)symbol label:(NSString*)label action:(SEL)action side:(int)side group:(int)group {
     UIButtonConfiguration* config = [UIButtonConfiguration plainButtonConfiguration];
     config.image = [UIImage systemImageNamed:symbol
                            withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
@@ -1040,6 +1274,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     // Touch and hold any key for its contextual controls and host-key options (populated by refreshHostKeyMenus)
     key.hidden = YES;
     objc_setAssociatedObject(key, &HostKeySideKey, @(side), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(key, &HostKeyGroupKey, @(group), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self.view addSubview:key];
     return key;
 }
@@ -1048,101 +1283,78 @@ static NSInteger HostKeysFitting(CGFloat length) {
     return [objc_getAssociatedObject(key, &HostKeySideKey) intValue];
 }
 
-// A touchscreen can't bring up the host's hidden Dock or menu bar (macOS has no touch gesture for
-// either yet), and system shortcuts need a keyboard. So the black bars around the picture hold
-// keys for them: system keys under the left thumb and editing keys under the right.
-//
-// The keys are listed most important first, alternating between the two groups so that when
-// fewer fit, each side loses its least important ones. A large phone on its side shows the first
-// twelve: four in the bar with the Dynamic Island, two above it and two below, and eight in the
-// other bar. Every shortcut is one the host's system handles with its default settings, and none
-// of them loses work.
+// Rebuilds the host keys when customized order/visibility changes in Settings or in-stream editor
+- (void)rebuildHostKeys {
+    if (_tornDown || ![self hostHasKeys] || _hostKeys == nil) {
+        return;
+    }
+    for (UIButton* key in _hostKeys) {
+        [key removeFromSuperview];
+    }
+    _hostKeys = nil;
+    _touchModeKey = nil;
+    _gameControlsKey = nil;
+    _rotationLockKey = nil;
+    _pasteHostKey = nil;
+    [self addHostKeys];
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    if (_statusCard != nil) {
+        [self.view bringSubviewToFront:_statusCard.viewController.view];
+    }
+}
+
+// Builds the host keys dynamically from HostKeyCatalog so user reordering and toggling
+// apply cleanly across Mac and Windows hosts.
 - (void)addHostKeys {
     if (_hostKeys != nil || ![self hostHasKeys]) {
         return;
     }
-    _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
-    _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    // HOST_KEY_LEFT is the bar with the island, which holds what controls this app; HOST_KEY_RIGHT
-    // is the other bar, which holds the host's system keys together and its editing keys together.
-    UIButton* keyboard = [self hostKeyWithSymbol:@"keyboard" label:@"Keyboard" action:@selector(hostKeyboardPressed) side:HOST_KEY_LEFT];
-    _touchModeKey = [self hostKeyWithSymbol:TOUCHSCREEN_SYMBOL label:@"Touch Mode" action:@selector(touchModeKeyPressed) side:HOST_KEY_LEFT];
-    [self updateTouchModeKey];
-    _gameControlsKey = [self hostKeyWithSymbol:@"gamecontroller" label:@"Game Controls" action:@selector(gameControlsKeyPressed) side:HOST_KEY_LEFT];
-    _gameControlsKey.accessibilityHint = @"Toggles on-screen game controls. Touch and hold for options.";
-    [self updateGameControlsKey];
-    NSArray<NSNumber*>* command = @[@(VK_LWIN)];  // The Windows key is Command on a Mac host
-    NSArray<NSNumber*>* shiftCommand = @[@(VK_LWIN), @(VK_LSHIFT)];
-    NSArray<NSNumber*>* control = @[@(VK_LCONTROL)];
-    UIButton* escape = [self hostKeyWithSymbol:@"escape" label:@"Escape" key:VK_ESCAPE modifiers:@[] side:HOST_KEY_RIGHT];
-    BOOL isMac = _streamConfig.hostPlatform != nil && [_streamConfig.hostPlatform caseInsensitiveCompare:@"macos"] == NSOrderedSame;
-    if (isMac) {
-        _hostKeys = @[
-            // System keys: Dock, Menu Bar, Mission Control, App Switcher.
-            // Control-F3 moves focus to the Dock, which shows it when hidden and in full-screen
-            // apps. The focus highlights an icon; Escape puts the Dock away again.
-            [self hostKeyWithSymbol:@"dock.rectangle" label:@"Dock" key:VK_F3 modifiers:control side:HOST_KEY_RIGHT],
-            // Control-F8 moves focus to the status menus, which shows the menu bar in a full-screen
-            // app. Control-F2 (focus the menu bar) is left to the front app and often does nothing.
-            [self hostKeyWithSymbol:@"menubar.rectangle" label:@"Menu Bar" key:VK_F8 modifiers:control side:HOST_KEY_RIGHT],
-            keyboard,
-            [self hostKeyWithSymbol:@"rectangle.3.group" label:@"Mission Control" key:VK_UP modifiers:control side:HOST_KEY_RIGHT],
-            // Command-Tab: a tap goes back to the app used before
-            [self hostKeyWithSymbol:@"rectangle.stack" label:@"App Switcher" key:VK_TAB modifiers:command side:HOST_KEY_RIGHT],
-            _touchModeKey,
-            _gameControlsKey,
-            // Editing keys: Escape, Undo, Copy, Paste
-            escape,
-            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:command side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:command side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:command side:HOST_KEY_RIGHT],
-            // With the keyboard: search, then type
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Spotlight" key:VK_SPACE modifiers:command side:HOST_KEY_LEFT],
-            // Where there is room for more (an iPad): more editing keys, then more system keys
-            [self hostKeyWithSymbol:@"arrow.uturn.forward" label:@"Redo" key:VK_Z modifiers:shiftCommand side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"selection.pin.in.out" label:@"Select All" key:VK_A modifiers:command side:HOST_KEY_RIGHT],
-            // Command-W closes a window or tab; an app asks before anything unsaved is lost
-            [self hostKeyWithSymbol:@"xmark.square" label:@"Close Window" key:VK_W modifiers:command side:HOST_KEY_RIGHT],
-            // Shift-Command-5: the screenshot and recording controls
-            [self hostKeyWithSymbol:@"camera.viewfinder" label:@"Screenshot" key:VK_5 modifiers:shiftCommand side:HOST_KEY_RIGHT],
-            // Control-Down: the front app's windows, as App Exposé
-            [self hostKeyWithSymbol:@"macwindow.on.rectangle" label:@"App Windows" key:VK_DOWN modifiers:control side:HOST_KEY_RIGHT],
-            // F11: the host sends function keys with the Function flag, which Show Desktop needs
-            [self hostKeyWithSymbol:@"menubar.dock.rectangle" label:@"Show Desktop" key:VK_F11 modifiers:@[] side:HOST_KEY_RIGHT],
-        ];
+    if (_shortcutQueue == nil) {
+        _shortcutQueue = dispatch_queue_create("com.moonlight.HostShortcuts", DISPATCH_QUEUE_SERIAL);
     }
-    else {
-        _hostKeys = @[
-            // System keys: Start, Task View, Switch Apps, Show Desktop
-            [self hostKeyWithSymbol:@"square.grid.2x2" label:@"Start" key:VK_LWIN modifiers:@[] side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"rectangle.on.rectangle" label:@"Task View" key:VK_TAB modifiers:command side:HOST_KEY_RIGHT],
-            keyboard,
-            // Alt-Tab: a tap goes back to the app used before
-            [self hostKeyWithSymbol:@"rectangle.stack" label:@"Switch Apps" key:VK_TAB modifiers:@[@(VK_LMENU)] side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"desktopcomputer" label:@"Show Desktop" key:VK_D modifiers:command side:HOST_KEY_RIGHT],
-            _touchModeKey,
-            _gameControlsKey,
-            // Editing keys: Escape, Undo, Copy, Paste
-            escape,
-            [self hostKeyWithSymbol:@"arrow.uturn.backward" label:@"Undo" key:VK_Z modifiers:control side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"doc.on.doc" label:@"Copy" key:VK_C modifiers:control side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"doc.on.clipboard" label:@"Paste" key:VK_V modifiers:control side:HOST_KEY_RIGHT],
-            // With the keyboard: search, then type
-            [self hostKeyWithSymbol:@"magnifyingglass" label:@"Search" key:VK_S modifiers:command side:HOST_KEY_LEFT],
-            // Where there is room for more (an iPad)
-            [self hostKeyWithSymbol:@"arrow.uturn.forward" label:@"Redo" key:VK_Y modifiers:control side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"selection.pin.in.out" label:@"Select All" key:VK_A modifiers:control side:HOST_KEY_RIGHT],
-            // Control-W closes a tab or document; an app asks before anything unsaved is lost
-            [self hostKeyWithSymbol:@"xmark.square" label:@"Close" key:VK_W modifiers:control side:HOST_KEY_RIGHT],
-            // Windows-Shift-S: the Snipping Tool's screenshot bar
-            [self hostKeyWithSymbol:@"camera.viewfinder" label:@"Screenshot" key:VK_S modifiers:@[@(VK_LWIN), @(VK_LSHIFT)] side:HOST_KEY_RIGHT],
-            [self hostKeyWithSymbol:@"folder" label:@"File Explorer" key:VK_E modifiers:command side:HOST_KEY_RIGHT],
-        ];
+    if (_hostKeyFeedback == nil) {
+        _hostKeyFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     }
-    // First, so it is always among the keys that fit
-    _rotationLockKey = [self hostKeyWithSymbol:@"lock.rotation.open" label:@"Rotation Lock" action:@selector(rotationLockPressed) side:HOST_KEY_LEFT];
-    _hostKeys = [@[_rotationLockKey] arrayByAddingObjectsFromArray:_hostKeys];
-    [self updateRotationLockKey];
+    BOOL isMac = [self isMacHost];
+    NSArray<HostKeySpec*>* specs = [HostKeyCatalog activeKeysForMac:isMac];
+    NSMutableArray<UIButton*>* keys = [NSMutableArray arrayWithCapacity:specs.count];
+
+    for (HostKeySpec* spec in specs) {
+        int side = (int)spec.side;
+        int group = (int)spec.group;
+        UIButton* button = nil;
+        if ([spec.id isEqualToString:@"rotationLock"]) {
+            button = [self hostKeyWithSymbol:spec.symbol label:spec.label action:@selector(rotationLockPressed) side:side group:group];
+            _rotationLockKey = button;
+            [self updateRotationLockKey];
+        }
+        else if ([spec.id isEqualToString:@"keyboard"]) {
+            button = [self hostKeyWithSymbol:spec.symbol label:spec.label action:@selector(hostKeyboardPressed) side:side group:group];
+        }
+        else if ([spec.id isEqualToString:@"touchMode"]) {
+            button = [self hostKeyWithSymbol:spec.symbol label:spec.label action:@selector(touchModeKeyPressed) side:side group:group];
+            _touchModeKey = button;
+            [self updateTouchModeKey];
+        }
+        else if ([spec.id isEqualToString:@"gameControls"]) {
+            button = [self hostKeyWithSymbol:spec.symbol label:spec.label action:@selector(gameControlsKeyPressed) side:side group:group];
+            button.accessibilityHint = @"Toggles on-screen game controls. Touch and hold for options.";
+            _gameControlsKey = button;
+            [self updateGameControlsKey];
+        }
+        else {
+            button = [self hostKeyWithSymbol:spec.symbol label:spec.label key:spec.vkCode modifiers:spec.modifiers side:side group:group];
+            if ([spec.id isEqualToString:@"paste"]) {
+                _pasteHostKey = button;
+            }
+        }
+        if (button != nil) {
+            [keys addObject:button];
+        }
+    }
+
+    _hostKeys = [keys copy];
     [self refreshHostKeyMenus];
     [self.view setNeedsLayout];
 }
@@ -1227,15 +1439,11 @@ static NSInteger HostKeysFitting(CGFloat length) {
 // Which of the three groups a key belongs to: this app's own controls, the host's system keys, or
 // its editing keys. Keys of a group always sit together.
 - (NSInteger)hostKeyGroup:(UIButton*)key {
-    if ([self hostKeySide:key] == HOST_KEY_LEFT) {
-        return HOST_KEY_GROUP_APP;
+    NSNumber* group = objc_getAssociatedObject(key, &HostKeyGroupKey);
+    if (group != nil) {
+        return MAX(HOST_KEY_GROUP_APP, MIN(HOST_KEY_GROUP_EDIT, group.integerValue));
     }
-    static NSSet<NSString*>* editing;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        editing = [NSSet setWithArray:@[@"Escape", @"Undo", @"Redo", @"Copy", @"Paste", @"Select All", @"Close Window", @"Close", @"Screenshot"]];
-    });
-    return [editing containsObject:key.largeContentTitle ?: @""] ? HOST_KEY_GROUP_EDIT : HOST_KEY_GROUP_SYSTEM;
+    return [self hostKeySide:key] == HOST_KEY_LEFT ? HOST_KEY_GROUP_APP : HOST_KEY_GROUP_SYSTEM;
 }
 
 // The `count` most important keys, sorted into their groups in the order given, each group's keys
@@ -1315,7 +1523,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     CGRect bounds = self.view.bounds;
     return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone
         && bounds.size.height > bounds.size.width
-        && [[AutoStreamSize hostKeysPlacement] isEqualToString:HOST_KEYS_IN_BARS]
+        && [[AutoStreamSize hostKeysPlacementWithHostUUID:_streamConfig.hostUUID] isEqualToString:HOST_KEYS_IN_BARS]
         && CGRectGetMinY(_pictureArea) - CGRectGetMinY(bounds) >= AutoStreamSize.minimumKeyStrip
         && CGRectGetMaxY(bounds) - CGRectGetMaxY(_pictureArea) >= AutoStreamSize.minimumKeyStrip;
 }
@@ -1437,7 +1645,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
 - (void)placeShownHostKeys {
     CGRect bounds = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
-    NSString* placement = [AutoStreamSize hostKeysPlacement];
+    NSString* placement = [AutoStreamSize hostKeysPlacementWithHostUUID:_streamConfig.hostUUID];
     CGFloat bottom = CGRectGetMaxY(bounds) - MAX(safe.bottom, HOST_KEY_GAP);
     CGFloat top = CGRectGetMinY(bounds) + MAX(safe.top, HOST_KEY_GAP);
 
@@ -1602,12 +1810,219 @@ static NSInteger HostKeysFitting(CGFloat length) {
         }
     }
     [_statsPanel placeIn:statsArea centered:statsCentered];
+    [_zoomBadge placeIn:area];
     [_hintView placeIn:area];
     [_resizeOverlay placeIn:area];
 }
 
+- (void)zoomToScale:(CGFloat)scale centeredAtViewPoint:(CGPoint)point {
+    if (_scrollView == nil || _streamView.bounds.size.width <= 0 || _streamView.bounds.size.height <= 0) {
+        return;
+    }
+    CGFloat clampedScale = MAX(_scrollView.minimumZoomScale, MIN(_scrollView.maximumZoomScale, scale));
+    if (clampedScale <= 1.02) {
+        [self resetZoom];
+        return;
+    }
+    CGPoint targetInStream = [self.view convertPoint:point toView:_streamView];
+    targetInStream.x = MAX(0, MIN(_streamView.bounds.size.width, targetInStream.x));
+    targetInStream.y = MAX(0, MIN(_streamView.bounds.size.height, targetInStream.y));
+    CGFloat width = _scrollView.bounds.size.width / clampedScale;
+    CGFloat height = _scrollView.bounds.size.height / clampedScale;
+    CGFloat x = MAX(0, MIN(_streamView.bounds.size.width - width, targetInStream.x - width / 2.0));
+    CGFloat y = MAX(0, MIN(_streamView.bounds.size.height - height, targetInStream.y - height / 2.0));
+
+    _zoomPanOverride = YES;
+    _suppressZoomOverrideReset = YES;
+    [self updateScrollGestures];
+    [_scrollView zoomToRect:CGRectMake(x, y, width, height) animated:YES];
+    [_zoomBadge updateWithScale:clampedScale];
+    _lastZoomedForMenus = YES;
+    [self refreshHostKeyMenus];
+}
+
+- (void)resetZoom {
+    if (_scrollView == nil) {
+        return;
+    }
+    _suppressZoomOverrideReset = NO;
+    _zoomPanOverride = NO;
+    if (_scrollView.zoomScale != 1.0) {
+        [_scrollView setZoomScale:1.0 animated:YES];
+    }
+    [self updateScrollGestures];
+    [_zoomBadge updateWithScale:1.0];
+    _lastZoomedForMenus = NO;
+    [self refreshHostKeyMenus];
+}
+
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    CGFloat scale = scrollView.zoomScale;
+    if (scale > 1.02) {
+        _suppressZoomOverrideReset = NO;
+        [_zoomBadge updateWithScale:scale];
+    }
+    else if (!_suppressZoomOverrideReset) {
+        [_zoomBadge updateWithScale:scale];
+        if (_zoomPanOverride) {
+            _zoomPanOverride = NO;
+            [self updateScrollGestures];
+        }
+    }
     [self layoutOverlays];
+    BOOL zoomed = scale > 1.02;
+    if (zoomed != _lastZoomedForMenus && (!_suppressZoomOverrideReset || zoomed)) {
+        _lastZoomedForMenus = zoomed;
+        [self refreshHostKeyMenus];
+    }
+}
+
+- (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
+    _suppressZoomOverrideReset = NO;
+    [_zoomBadge updateWithScale:scale];
+    if (scale <= 1.02 && _zoomPanOverride) {
+        _zoomPanOverride = NO;
+        [self updateScrollGestures];
+    }
+    _lastZoomedForMenus = scale > 1.02;
+    [self refreshHostKeyMenus];
+}
+
+- (void)pasteFromDeviceClipboardPressed {
+    [_streamView pasteFromDeviceClipboard];
+}
+
+- (void)streamViewDidAttemptClipboardPaste:(BOOL)hadText {
+    if (hadText) {
+        [self showHints:@[@"Pasted from device clipboard"] symbols:@[@"doc.on.clipboard"]];
+    }
+    else {
+        [self showHints:@[@"Device clipboard has no text to paste"] symbols:@[@"doc.on.clipboard"]];
+    }
+}
+
+- (void)toggleStatsOverlay {
+    if (_statsUpdateTimer != nil) {
+        [_statsUpdateTimer invalidate];
+        _statsUpdateTimer = nil;
+        _settings.statsOverlay = NO;
+        [_statsPanel hide];
+        _lastOverlayText = nil;
+    }
+    else {
+        _settings.statsOverlay = YES;
+#if DEBUG
+        if (self.previewState != nil) {
+            _statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                               target:self
+                                                             selector:@selector(updatePreviewStats)
+                                                             userInfo:nil
+                                                              repeats:YES];
+            [self updatePreviewStats];
+        }
+        else
+#endif
+        {
+            _statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
+                                                               target:self
+                                                             selector:@selector(updateStatsOverlay)
+                                                             userInfo:nil
+                                                              repeats:YES];
+            [self updateStatsOverlay];
+        }
+    }
+    [self refreshHostKeyMenus];
+}
+
+- (void)reconnectDisplayManually {
+    if (_reconnecting || _tornDown || _leaving) {
+        return;
+    }
+    CGSize targetSize = _streamConfig.automaticResolution
+        ? [self automaticPixelSize]
+        : CGSizeMake(_streamConfig.width, _streamConfig.height);
+    [self reconnectAtSize:targetSize withOverlayTitle:@"Reconnecting…"];
+}
+
+- (void)presentHostKeysEditor {
+    Class editorClass = NSClassFromString(@"HostKeysEditorEntry");
+    SEL selector = NSSelectorFromString(@"makeViewControllerWithIsMac:");
+    if (editorClass != Nil && [editorClass respondsToSelector:selector]) {
+        typedef UIViewController* (*MakeEditorFn)(id, SEL, BOOL);
+        MakeEditorFn fn = (MakeEditorFn)[editorClass methodForSelector:selector];
+        UIViewController* editorVC = fn(editorClass, selector, [self isMacHost]);
+        if (editorVC != nil) {
+            [self presentViewController:editorVC animated:YES completion:nil];
+        }
+    }
+}
+
+- (void)confirmQuitAppAndDisconnect {
+    if (_quittingApp || _tornDown || _leaving) {
+        return;
+    }
+    NSString* appName = _streamConfig.appName.length > 0 ? _streamConfig.appName : @"App";
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Quit %@?", appName]
+                                                                   message:@"Unsaved progress in the running app may be lost."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak StreamFrameViewController* weakSelf = self;
+    UIAlertAction* quitAction = [UIAlertAction actionWithTitle:@"Quit & Disconnect"
+                                                         style:UIAlertActionStyleDestructive
+                                                       handler:^(UIAlertAction* action) {
+        [weakSelf quitAppAndDisconnect];
+    }];
+    [alert addAction:quitAction];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)quitAppAndDisconnect {
+    if (_quittingApp || _tornDown || _leaving) {
+        return;
+    }
+    _quittingApp = YES;
+    [self showResizeOverlayWithTitle:@"Quitting…"];
+#if DEBUG
+    if (self.previewState != nil) {
+        _quittingApp = NO;
+        [self returnToMainFrame];
+        return;
+    }
+#endif
+    __weak StreamFrameViewController* weakSelf = self;
+    NSString* host = _streamConfig.host;
+    unsigned short httpsPort = _streamConfig.httpsPort;
+    NSData* serverCert = _streamConfig.serverCert;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        HttpManager* hMan = [[HttpManager alloc] initWithAddress:host httpsPort:httpsPort serverCert:serverCert];
+        HttpResponse* quitResponse = [[HttpResponse alloc] init];
+        HttpRequest* quitRequest = [HttpRequest requestForResponse:quitResponse withUrlRequest:[hMan newQuitAppRequest]];
+        [hMan executeRequestSynchronously:quitRequest];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            StreamFrameViewController* strongSelf = weakSelf;
+            if (strongSelf == nil || strongSelf->_tornDown) {
+                return;
+            }
+            strongSelf->_quittingApp = NO;
+            if (quitResponse.statusCode == 200) {
+                [strongSelf returnToMainFrame];
+            }
+            else {
+                [strongSelf->_resizeOverlay hide];
+                NSString* msg = quitResponse.statusMessage.length > 0
+                    ? quitResponse.statusMessage
+                    : @"The host did not confirm quitting the app. Disconnect anyway?";
+                UIAlertController* err = [UIAlertController alertControllerWithTitle:@"Couldn't Quit App"
+                                                                             message:msg
+                                                                      preferredStyle:UIAlertControllerStyleAlert];
+                [err addAction:[UIAlertAction actionWithTitle:@"Stay Connected" style:UIAlertActionStyleCancel handler:nil]];
+                [err addAction:[UIAlertAction actionWithTitle:@"Disconnect" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+                    [strongSelf returnToMainFrame];
+                }]];
+                [strongSelf presentViewController:err animated:YES completion:nil];
+            }
+        });
+    });
 }
 
 - (void)hostKeyTouched {
@@ -1713,8 +2128,11 @@ static NSInteger HostKeysFitting(CGFloat length) {
         return [ExternalDisplay pixelSize];
     }
     CGFloat scale = self.view.window.screen.scale ?: self.traitCollection.displayScale;
-    return [AutoStreamSize pixelSizeWithViewSize:self.view.bounds.size safeArea:self.view.safeAreaInsets
-                                           scale:scale hostPlatform:_streamConfig.hostPlatform];
+    return [AutoStreamSize pixelSizeWithViewSize:self.view.bounds.size
+                                        safeArea:self.view.safeAreaInsets
+                                           scale:scale
+                                    hostPlatform:_streamConfig.hostPlatform
+                                        hostUUID:_streamConfig.hostUUID];
 }
 
 - (void)reconnectIfSizeChanged {
@@ -1741,9 +2159,13 @@ static NSInteger HostKeysFitting(CGFloat length) {
 }
 
 // Stops the stream and starts it again as a resume of the same app at a new size, without
-// leaving this screen. The last frame stays up under a small "Resizing" card until the new
-// picture arrives.
+// leaving this screen. The last frame stays up under a small "Resizing" (or custom) card until
+// the new picture arrives.
 - (void)reconnectAtSize:(CGSize)size {
+    [self reconnectAtSize:size withOverlayTitle:nil];
+}
+
+- (void)reconnectAtSize:(CGSize)size withOverlayTitle:(nullable NSString*)overlayTitle {
     int width = (int)size.width;
     int height = (int)size.height;
     int frameRate = _streamConfig.automaticFrameRate ? [self automaticFrameRate] : _streamConfig.frameRate;
@@ -1766,7 +2188,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     [_streamView retireVideoLayers];
     [_streamView updateStreamAspectRatio];
     [self useExternalDisplayIfConnected];
-    [self showResizeOverlay];
+    [self showResizeOverlayWithTitle:overlayTitle];
     [self.view setNeedsLayout];
 
 #if DEBUG
@@ -1797,12 +2219,16 @@ static NSInteger HostKeysFitting(CGFloat length) {
 }
 
 - (void)showResizeOverlay {
+    [self showResizeOverlayWithTitle:nil];
+}
+
+- (void)showResizeOverlayWithTitle:(nullable NSString*)title {
     if (_resizeOverlay == nil) {
         _resizeOverlay = [[StreamResizeOverlay alloc] initWithFrame:CGRectZero];
         [self.view addSubview:_resizeOverlay];
     }
     [self.view bringSubviewToFront:_resizeOverlay];
-    [_resizeOverlay show];
+    [_resizeOverlay showWithTitle:title];
     [self layoutOverlays];
 }
 
@@ -1849,6 +2275,11 @@ static NSInteger HostKeysFitting(CGFloat length) {
         }
         [[NSNotificationCenter defaultCenter] removeObserver:self];
 #if !TARGET_OS_TV
+        _suspendedForBackground = NO;
+        [self endBackgroundTaskIfNeeded];
+        [Connection setAudioMuted:NO];
+        _keyboardShiftY = 0;
+        _scrollView.transform = CGAffineTransformIdentity;
         _resizeGeneration++;
         _reconnecting = NO;
         [_hintView hide];
@@ -1861,27 +2292,68 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 }
 
-#if 0
-- (void)keyboardWillShow:(NSNotification *)notification {
-    _keyboardSize = [[[notification userInfo] objectForKey:UIKeyboardFrameBeginUserInfoKey] CGRectValue].size;
-
-    [UIView animateWithDuration:0.3 animations:^{
-        CGRect frame = self->_scrollView.frame;
-        frame.size.height -= self->_keyboardSize.height;
-        self->_scrollView.frame = frame;
-    }];
+#if !TARGET_OS_TV
+- (void)endBackgroundTaskIfNeeded {
+    if (_backgroundTaskId != UIBackgroundTaskInvalid) {
+        UIBackgroundTaskIdentifier taskId = _backgroundTaskId;
+        _backgroundTaskId = UIBackgroundTaskInvalid;
+        [[UIApplication sharedApplication] endBackgroundTask:taskId];
+    }
 }
 
--(void)keyboardWillHide:(NSNotification *)notification {
-    // NOTE: UIKeyboardFrameEndUserInfoKey returns a different keyboard size
-    // than UIKeyboardFrameBeginUserInfoKey, so it's unsuitable for use here
-    // to undo the changes made by keyboardWillShow.
-    
-    [UIView animateWithDuration:0.3 animations:^{
-        CGRect frame = self->_scrollView.frame;
-        frame.size.height += self->_keyboardSize.height;
-        self->_scrollView.frame = frame;
-    }];
+- (void)keyboardWillChangeFrame:(NSNotification *)notification {
+    if (_scrollView == nil || _tornDown || _leaving || self.view.window == nil || CGRectIsEmpty(_pictureArea)) {
+        return;
+    }
+    CGRect endFrameScreen = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    id<UICoordinateSpace> screenSpace = self.view.window.screen.coordinateSpace ?: [UIScreen mainScreen].coordinateSpace;
+    CGRect keyboardFrame = [self.view convertRect:endFrameScreen fromCoordinateSpace:screenSpace];
+    CGRect intersection = CGRectIntersection(self.view.bounds, keyboardFrame);
+    CGFloat overlap = (!CGRectIsNull(intersection) && intersection.size.height > 0)
+        ? (CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(intersection))
+        : 0.0;
+
+    CGFloat shiftY = 0.0;
+    if (overlap > 0.0) {
+        CGFloat keyboardTopY = CGRectGetMinY(intersection);
+        CGFloat anchorY = CGRectGetMidY(_pictureArea);
+        if ([_streamView hasLastDirectTouchPoint]) {
+            CGPoint touchedInView = [self.view convertPoint:[_streamView lastDirectTouchPoint] fromView:_streamView];
+            anchorY = touchedInView.y + _keyboardShiftY;
+        }
+        CGFloat desiredShift = MAX(0.0, anchorY - (keyboardTopY - 24.0));
+        CGFloat maxShift = MIN(overlap, _pictureArea.size.height * 0.65);
+        shiftY = MAX(0.0, MIN(desiredShift, maxShift));
+    }
+
+    NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (duration <= 0) {
+        duration = 0.25;
+    }
+    UIViewAnimationCurve curve = (UIViewAnimationCurve)[notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | ((UIViewAnimationOptions)curve << 16);
+    _keyboardShiftY = shiftY;
+    [UIView animateWithDuration:duration delay:0 options:options animations:^{
+        self->_scrollView.transform = shiftY > 0
+            ? CGAffineTransformMakeTranslation(0, -shiftY)
+            : CGAffineTransformIdentity;
+    } completion:nil];
+}
+
+- (void)keyboardWillHide:(NSNotification *)notification {
+    if (_scrollView == nil) {
+        return;
+    }
+    NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (duration <= 0) {
+        duration = 0.25;
+    }
+    UIViewAnimationCurve curve = (UIViewAnimationCurve)[notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | ((UIViewAnimationOptions)curve << 16);
+    _keyboardShiftY = 0.0;
+    [UIView animateWithDuration:duration delay:0 options:options animations:^{
+        self->_scrollView.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 #endif
 
@@ -2186,6 +2658,24 @@ static NSInteger HostKeysFitting(CGFloat length) {
         _inactivityTimer = nil;
     }
 #if !TARGET_OS_TV
+    if (_suspendedForBackground) {
+        _suspendedForBackground = NO;
+        [self endBackgroundTaskIfNeeded];
+        NSTimeInterval elapsed = _backgroundEnteredAt != nil ? [[NSDate date] timeIntervalSinceDate:_backgroundEnteredAt] : DBL_MAX;
+        _backgroundEnteredAt = nil;
+        if (elapsed <= 120.0 && !_tornDown && !_leaving) {
+            Log(LOG_I, @"Quick-resuming stream after %.1fs in background", elapsed);
+            CGSize targetSize = _streamConfig.automaticResolution
+                ? [self automaticPixelSize]
+                : CGSizeMake(_streamConfig.width, _streamConfig.height);
+            [self reconnectAtSize:targetSize withOverlayTitle:@"Reconnecting…"];
+        }
+        else {
+            Log(LOG_I, @"Background duration (%.1fs) exceeded quick-resume window; closing stream", elapsed);
+            [self returnToMainFrame];
+        }
+        return;
+    }
     if (_resizePending && !_reconnecting) {
         _resizePending = NO;
         [self scheduleResizeCheck];
@@ -2195,13 +2685,41 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 // This fires when the home button is pressed
 - (void)applicationDidEnterBackground:(UIApplication *)application {
-    Log(LOG_I, @"Terminating stream immediately for backgrounding");
-
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
-    
+#if !TARGET_OS_TV
+    if ([HostOverridesStore quickResumeEnabled] && _pictureShown && !_leaving && !_tornDown && _statusCard == nil) {
+        Log(LOG_I, @"Suspending stream for quick resume in background");
+        _suspendedForBackground = YES;
+        _backgroundEnteredAt = [NSDate date];
+        [_streamView cancelInputForReconnect];
+        [_statsUpdateTimer invalidate];
+        _statsUpdateTimer = nil;
+        [_statsPanel hide];
+        [_streamView retireVideoLayers];
+        [self endBackgroundTaskIfNeeded];
+        __weak StreamFrameViewController* weakSelf = self;
+        _backgroundTaskId = [application beginBackgroundTaskWithName:@"MoonlightQuickResumeStop" expirationHandler:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf endBackgroundTaskIfNeeded];
+            });
+        }];
+        StreamManager* streamMan = _streamMan;
+        if (streamMan != nil) {
+            [streamMan stopStreamWithCompletion:^{
+                [weakSelf endBackgroundTaskIfNeeded];
+            }];
+        }
+        else {
+            [self endBackgroundTaskIfNeeded];
+        }
+        return;
+    }
+#endif
+
+    Log(LOG_I, @"Terminating stream immediately for backgrounding");
     [self returnToMainFrame];
 }
 
@@ -2273,7 +2791,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     
     dispatch_async(dispatch_get_main_queue(), ^{
 #if !TARGET_OS_TV
-        if ([self stopIfTornDown]) {
+        if ([self stopIfTornDown] || self->_suspendedForBackground) {
             return;
         }
 #endif

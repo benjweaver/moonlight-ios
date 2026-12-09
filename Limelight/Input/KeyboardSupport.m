@@ -8,12 +8,32 @@
 
 #import "KeyboardSupport.h"
 #include <Limelight.h>
+#include <os/lock.h>
+
+static os_unfair_lock sSwappedModifierKeyLock = OS_UNFAIR_LOCK_INIT;
+// Tracks the exact VK sent on key-down for Left/Right GUI and Control so key-up always
+// releases the matching VK even if swapCmdCtrl changes while a modifier is held.
+static short sActiveModifierVks[4] = {0, 0, 0, 0};
+
+static inline int ModifierSlotForUsage(UIKeyboardHIDUsage usage) API_AVAILABLE(ios(13.4)) {
+    switch (usage) {
+        case UIKeyboardHIDUsageKeyboardLeftGUI: return 0;
+        case UIKeyboardHIDUsageKeyboardLeftControl: return 1;
+        case UIKeyboardHIDUsageKeyboardRightGUI: return 2;
+        case UIKeyboardHIDUsageKeyboardRightControl: return 3;
+        default: return -1;
+    }
+}
 
 @implementation KeyboardSupport
 
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4)) {
+    return [self sendKeyEventForPress:press down:down swapCmdCtrl:NO];
+}
+
++ (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down swapCmdCtrl:(BOOL)swapCmdCtrl API_AVAILABLE(ios(13.4)) {
     if (press.key != nil) {
-        return [KeyboardSupport sendKeyEvent:press.key down:down];
+        return [KeyboardSupport sendKeyEvent:press.key down:down swapCmdCtrl:swapCmdCtrl];
     }
     else {
         short keyCode;
@@ -45,6 +65,10 @@
 }
 
 + (BOOL)sendKeyEvent:(UIKey*)key down:(BOOL)down API_AVAILABLE(ios(13.4)) {
+    return [self sendKeyEvent:key down:down swapCmdCtrl:NO];
+}
+
++ (BOOL)sendKeyEvent:(UIKey*)key down:(BOOL)down swapCmdCtrl:(BOOL)swapCmdCtrl API_AVAILABLE(ios(13.4)) {
     char modifierFlags = 0;
     short keyCode = 0;
     
@@ -55,17 +79,17 @@
         modifierFlags |= MODIFIER_ALT;
     }
     if (key.modifierFlags & UIKeyModifierControl) {
-        modifierFlags |= MODIFIER_CTRL;
+        modifierFlags |= swapCmdCtrl ? MODIFIER_META : MODIFIER_CTRL;
     }
     if (key.modifierFlags & UIKeyModifierCommand) {
-        modifierFlags |= MODIFIER_META;
+        modifierFlags |= swapCmdCtrl ? MODIFIER_CTRL : MODIFIER_META;
     }
     
     // This converts UIKeyboardHIDUsage values to Win32 VK_* values
     // https://docs.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
     if (key.keyCode >= UIKeyboardHIDUsageKeyboardA &&
         key.keyCode <= UIKeyboardHIDUsageKeyboardZ) {
-        keyCode = (key.keyCode - UIKeyboardHIDUsageKeyboardA) + 0x41;
+        keyCode = (short)((key.keyCode - UIKeyboardHIDUsageKeyboardA) + 0x41);
     }
     else if (key.keyCode == UIKeyboardHIDUsageKeyboard0) {
         // This key is at the beginning of the VK_ range but the end
@@ -74,7 +98,7 @@
     }
     else if (key.keyCode >= UIKeyboardHIDUsageKeyboard1 &&
              key.keyCode <= UIKeyboardHIDUsageKeyboard9) {
-        keyCode = (key.keyCode - UIKeyboardHIDUsageKeyboard1) + 0x31;
+        keyCode = (short)((key.keyCode - UIKeyboardHIDUsageKeyboard1) + 0x31);
     }
     else if (key.keyCode == UIKeyboardHIDUsageKeypad0) {
         // This key is at the beginning of the VK_ range but the end
@@ -83,18 +107,18 @@
     }
     else if (key.keyCode >= UIKeyboardHIDUsageKeypad1 &&
              key.keyCode <= UIKeyboardHIDUsageKeypad9) {
-        keyCode = (key.keyCode - UIKeyboardHIDUsageKeypad1) + 0x61;
+        keyCode = (short)((key.keyCode - UIKeyboardHIDUsageKeypad1) + 0x61);
     }
     else if (key.keyCode >= UIKeyboardHIDUsageKeyboardF1 &&
              key.keyCode <= UIKeyboardHIDUsageKeyboardF12) {
-        keyCode = (key.keyCode - UIKeyboardHIDUsageKeyboardF1) + 0x70;
+        keyCode = (short)((key.keyCode - UIKeyboardHIDUsageKeyboardF1) + 0x70);
     }
     else if (key.keyCode >= UIKeyboardHIDUsageKeyboardF13 &&
              key.keyCode <= UIKeyboardHIDUsageKeyboardF24) {
-        keyCode = (key.keyCode - UIKeyboardHIDUsageKeyboardF13) + 0x7C;
+        keyCode = (short)((key.keyCode - UIKeyboardHIDUsageKeyboardF13) + 0x7C);
     }
     else {
-        switch (key.keyCode) {
+        switch ((NSInteger)key.keyCode) {
             case UIKeyboardHIDUsageKeyboardReturnOrEnter:
                 keyCode = 0x0D;
                 break;
@@ -226,10 +250,10 @@
                 keyCode = 0xF8;
                 break;
             case UIKeyboardHIDUsageKeyboardLeftGUI:
-                keyCode = 0x5B;
+                keyCode = swapCmdCtrl ? 0xA2 : 0x5B;
                 break;
             case UIKeyboardHIDUsageKeyboardLeftControl:
-                keyCode = 0xA2;
+                keyCode = swapCmdCtrl ? 0x5B : 0xA2;
                 break;
             case UIKeyboardHIDUsageKeyboardLeftShift:
                 keyCode = 0xA0;
@@ -238,10 +262,10 @@
                 keyCode = 0xA4;
                 break;
             case UIKeyboardHIDUsageKeyboardRightGUI:
-                keyCode = 0x5C;
+                keyCode = swapCmdCtrl ? 0xA3 : 0x5C;
                 break;
             case UIKeyboardHIDUsageKeyboardRightControl:
-                keyCode = 0xA3;
+                keyCode = swapCmdCtrl ? 0x5C : 0xA3;
                 break;
             case UIKeyboardHIDUsageKeyboardRightShift:
                 keyCode = 0xA1;
@@ -254,39 +278,67 @@
                 break;
             default:
                 NSLog(@"Unhandled HID usage: %lu", (unsigned long)key.keyCode);
-                assert(0);
-                return false;
+                return NO;
+        }
+    }
+
+    int modifierSlot = ModifierSlotForUsage(key.keyCode);
+    if (modifierSlot >= 0) {
+        short staleVkToRelease = 0;
+        os_unfair_lock_lock(&sSwappedModifierKeyLock);
+        if (down) {
+            if (sActiveModifierVks[modifierSlot] != 0 && sActiveModifierVks[modifierSlot] != keyCode) {
+                staleVkToRelease = sActiveModifierVks[modifierSlot];
+            }
+            sActiveModifierVks[modifierSlot] = keyCode;
+        } else {
+            if (sActiveModifierVks[modifierSlot] != 0) {
+                keyCode = sActiveModifierVks[modifierSlot];
+            }
+            sActiveModifierVks[modifierSlot] = 0;
+        }
+        os_unfair_lock_unlock(&sSwappedModifierKeyLock);
+
+        if (staleVkToRelease != 0) {
+            LiSendKeyboardEvent(0x8000 | staleVkToRelease, KEY_ACTION_UP, modifierFlags);
         }
     }
     
     LiSendKeyboardEvent(0x8000 | keyCode,
                         down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
                         modifierFlags);
-    return true;
+    return YES;
 }
 
 + (struct KeyEvent)translateKeyEvent:(unichar)inputChar withModifierFlags:(UIKeyModifierFlags)modifierFlags {
+    return [self translateKeyEvent:inputChar withModifierFlags:modifierFlags swapCmdCtrl:NO];
+}
+
++ (struct KeyEvent)translateKeyEvent:(unichar)inputChar withModifierFlags:(UIKeyModifierFlags)modifierFlags swapCmdCtrl:(BOOL)swapCmdCtrl {
     struct KeyEvent event;
     event.keycode = 0;
     event.modifier = 0;
     event.modifierKeycode = 0;
     
-    switch (modifierFlags) {
-        case UIKeyModifierAlphaShift:
-        case UIKeyModifierShift:
-            [KeyboardSupport addShiftModifier:&event];
-            break;
-        case UIKeyModifierControl:
-            [KeyboardSupport addControlModifier:&event];
-            break;
-        case UIKeyModifierCommand:
+    if (modifierFlags & (UIKeyModifierAlphaShift | UIKeyModifierShift)) {
+        [KeyboardSupport addShiftModifier:&event];
+    }
+    if (modifierFlags & UIKeyModifierAlternate) {
+        [KeyboardSupport addAltModifier:&event];
+    }
+    if (modifierFlags & UIKeyModifierControl) {
+        if (swapCmdCtrl) {
             [KeyboardSupport addMetaModifier:&event];
-            break;
-        case UIKeyModifierAlternate:
-            [KeyboardSupport addAltModifier:&event];
-            break;
-        case UIKeyModifierNumericPad:
-            break;
+        } else {
+            [KeyboardSupport addControlModifier:&event];
+        }
+    }
+    if (modifierFlags & UIKeyModifierCommand) {
+        if (swapCmdCtrl) {
+            [KeyboardSupport addControlModifier:&event];
+        } else {
+            [KeyboardSupport addMetaModifier:&event];
+        }
     }
     if (inputChar >= 0x30 && inputChar <= 0x39) {
         // Numbers 0-9
@@ -298,7 +350,7 @@
     } else if (inputChar >= 0x61 && inputChar <= 0x7A) {
         // Lower case letters
         event.keycode = inputChar - (0x61 - 0x41);
-    } switch (inputChar) {
+    } else switch (inputChar) {
         case ' ': // Spacebar
             event.keycode = 0x20;
             break;
@@ -430,23 +482,31 @@
 }
 
 + (void) addShiftModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_SHIFT;
-    event->modifierKeycode = 0x10;
+    event->modifier |= MODIFIER_SHIFT;
+    if (event->modifierKeycode == 0) {
+        event->modifierKeycode = 0x10;
+    }
 }
 
 + (void) addControlModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_CTRL;
-    event->modifierKeycode = 0x11;
+    event->modifier |= MODIFIER_CTRL;
+    if (event->modifierKeycode == 0) {
+        event->modifierKeycode = 0x11;
+    }
 }
 
 + (void) addMetaModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_META;
-    event->modifierKeycode = 0x5B;
+    event->modifier |= MODIFIER_META;
+    if (event->modifierKeycode == 0) {
+        event->modifierKeycode = 0x5B;
+    }
 }
 
 + (void) addAltModifier:(struct KeyEvent*)event {
-    event->modifier = MODIFIER_ALT;
-    event->modifierKeycode = 0x12;
+    event->modifier |= MODIFIER_ALT;
+    if (event->modifierKeycode == 0) {
+        event->modifierKeycode = 0x12;
+    }
 }
 
 @end

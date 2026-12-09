@@ -290,6 +290,13 @@ final class StreamResizeOverlay: UIView {
     }
 
     @objc func show() {
+        show(title: nil)
+    }
+
+    @objc(showWithTitle:) func show(title: String?) {
+        let customTitle = (title?.isEmpty == false) ? title : nil
+        label.text = customTitle ?? String(localized: "Resizing…")
+        accessibilityLabel = customTitle ?? String(localized: "Resizing the picture to fit the screen")
         spinner.startAnimating()
         relayout()
         UIAccessibility.post(notification: .announcement, argument: accessibilityLabel)
@@ -332,6 +339,135 @@ final class StreamResizeOverlay: UIView {
                                width: spinnerSize.width, height: spinnerSize.height)
         let labelX = rightToLeft ? pad.right : pad.left + spinnerSize.width + Theme.Space.small
         label.frame = CGRect(x: labelX, y: pad.top + (contentHeight - textSize.height) / 2,
+                             width: textSize.width, height: textSize.height)
+    }
+}
+
+/// A compact floating pill shown while the stream picture is zoomed, letting the user see the
+/// current zoom level and tap to reset to 1.0×.
+@objc(StreamZoomBadge)
+final class StreamZoomBadge: UIView {
+    private let material = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+    private let symbol = UIImageView()
+    private let label = UILabel()
+    private var area = CGRect.zero
+    private var isShowing = false
+
+    @objc var onReset: (() -> Void)?
+
+    private static let padding = UIEdgeInsets(top: Theme.Space.small, left: Theme.Space.medium,
+                                              bottom: Theme.Space.small, right: Theme.Space.medium)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        overrideUserInterfaceStyle = .dark
+        layer.cornerCurve = .continuous
+        clipsToBounds = true
+        alpha = 0
+        isHidden = true
+
+        material.frame = bounds
+        material.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        material.isUserInteractionEnabled = false
+        addSubview(material)
+
+        symbol.image = UIImage(systemName: "magnifyingglass")
+        symbol.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .footnote, scale: .medium)
+        symbol.tintColor = .label
+        symbol.contentMode = .center
+        material.contentView.addSubview(symbol)
+
+        label.font = UIFontMetrics(forTextStyle: .footnote)
+            .scaledFont(for: .monospacedDigitSystemFont(ofSize: 13, weight: .semibold), maximumPointSize: 18)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .label
+        label.numberOfLines = 1
+        material.contentView.addSubview(label)
+
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityHint = String(localized: "Resets zoom to fit the screen")
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        addGestureRecognizer(tap)
+
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: Self, _) in
+            DispatchQueue.main.async { view.relayout() }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        let padX = max(0, (Theme.minimumTarget - bounds.width) / 2)
+        let padY = max(0, (Theme.minimumTarget - bounds.height) / 2)
+        return bounds.insetBy(dx: -padX, dy: -padY).contains(point)
+    }
+
+    override func accessibilityActivate() -> Bool {
+        handleTap()
+        return true
+    }
+
+    @objc private func handleTap() {
+        onReset?()
+    }
+
+    @objc func update(scale: CGFloat) {
+        if scale > 1.02 {
+            let formatted = String(format: "%.1f× · %@", scale, String(localized: "Reset"))
+            if label.text != formatted {
+                label.text = formatted
+                accessibilityLabel = String(format: String(localized: "Zoomed %.1f×, reset zoom"), scale)
+                relayout()
+            }
+            if !isShowing {
+                isShowing = true
+                isHidden = false
+                UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                    self.alpha = 1
+                }
+            }
+        } else if isShowing || !isHidden || alpha > 0 {
+            isShowing = false
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState]) {
+                self.alpha = 0
+            } completion: { _ in
+                if !self.isShowing {
+                    self.isHidden = true
+                }
+            }
+        }
+    }
+
+    @objc func place(in area: CGRect) {
+        self.area = area
+        relayout()
+    }
+
+    private func relayout() {
+        let pad = Self.padding
+        let symbolSize = symbol.intrinsicContentSize
+        let symbolGap = Theme.Space.xSmall
+        let maxText = max(0, area.width - pad.left - pad.right - symbolSize.width - symbolGap)
+        let text = label.sizeThatFits(CGSize(width: maxText, height: .greatestFiniteMagnitude))
+        let textSize = CGSize(width: min(ceil(text.width), maxText), height: ceil(text.height))
+        let contentHeight = max(textSize.height, symbolSize.height)
+        let size = CGSize(width: pad.left + symbolSize.width + symbolGap + textSize.width + pad.right,
+                          height: pad.top + contentHeight + pad.bottom)
+        frame = CGRect(x: area.midX - size.width / 2, y: area.minY,
+                       width: size.width, height: size.height).integral
+        layer.cornerRadius = size.height / 2
+
+        let rightToLeft = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        var cursor = rightToLeft ? size.width - pad.left : pad.left
+        symbol.frame = CGRect(x: rightToLeft ? cursor - symbolSize.width : cursor, y: pad.top,
+                              width: symbolSize.width, height: contentHeight)
+        cursor += (rightToLeft ? -1 : 1) * (symbolSize.width + symbolGap)
+        label.frame = CGRect(x: rightToLeft ? cursor - textSize.width : cursor,
+                             y: pad.top + (contentHeight - textSize.height) / 2,
                              width: textSize.width, height: textSize.height)
     }
 }

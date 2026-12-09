@@ -175,6 +175,8 @@ struct SettingsView: View {
             }
             .settingsPickerValue()
 
+            TouchpadSpeedSlider(model: model)
+
             Toggle("Use Apple Pencil as a pen", isOn: $model.pencilAsPen)
                 .disabled(!model.isPad)
         } header: {
@@ -194,7 +196,13 @@ struct SettingsView: View {
             }
             .settingsPickerValue()
         } footer: {
-            SettingsFooter("In Touchscreen mode, swiping with three fingers switches spaces or desktops and opens Mission Control or Task View.")
+            SettingsFooter("In Touchscreen and Touchpad modes, swiping with three fingers switches spaces or desktops and opens Mission Control or Task View.")
+        }
+
+        Section {
+            Toggle("Swap Command and Control on Windows", isOn: $model.swapCmdCtrlOnWindows)
+        } footer: {
+            SettingsFooter("Swaps Command and Control on hardware keyboards when streaming to Windows or other non-Mac computers.")
         }
 
         Section {
@@ -207,6 +215,10 @@ struct SettingsView: View {
             }
             .settingsPickerValue()
             .disabled(!model.hostKeysShown)
+
+            NavigationLink("Customize Host Keys") {
+                HostKeysEditorView(initialIsMac: true)
+            }
         } footer: {
             SettingsFooter(model.hostKeysShown
                  ? "Host keys are shortcuts for the computer, such as Dock and Mission Control, shown beside the picture when Touch mode is Touchscreen."
@@ -286,6 +298,12 @@ struct SettingsView: View {
             Toggle("Show hints", isOn: $model.hintsShown)
         } footer: {
             SettingsFooter("Short tips over the picture, such as how to end a stream as it starts and how to bring hidden keys back. To end a stream, swipe in from the left edge; for the keyboard, tap with three fingers; to show or hide the keys, tap with four.")
+        }
+
+        Section {
+            Toggle("Quick resume on app switch", isOn: $model.quickResumeOnReturn)
+        } footer: {
+            SettingsFooter("Keeps the stream ready to reconnect automatically if you switch apps and return within 2 minutes.")
         }
 
         Section {
@@ -497,5 +515,438 @@ private struct SettingsFooter: View {
     var body: some View {
         Text(text)
             .foregroundStyle(Color.settingsSecondaryText)
+    }
+}
+
+// MARK: - Touchpad speed
+
+private struct TouchpadSpeedSlider: View {
+    @Bindable var model: SettingsModel
+
+    private var speedText: String {
+        model.touchpadSensitivity.formatted(.number.precision(.fractionLength(1...2))) + "×"
+    }
+
+    private var isModified: Bool {
+        abs(model.touchpadSensitivity - 1.0) > 0.01
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.small) {
+            LabeledContent("Touchpad speed") {
+                Text(speedText)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.settingsSecondaryText)
+            }
+            .accessibilityHidden(true)
+
+            Slider(value: $model.touchpadSensitivity, in: 0.4...2.5, step: 0.05) {
+                Text("Touchpad speed")
+            } minimumValueLabel: {
+                Image(systemName: "tortoise")
+                    .accessibilityHidden(true)
+            } maximumValueLabel: {
+                Image(systemName: "hare")
+                    .accessibilityHidden(true)
+            }
+            .accessibilityValue(speedText)
+
+            if isModified {
+                Button("Reset") {
+                    model.touchpadSensitivity = 1.0
+                }
+            }
+        }
+        .padding(.vertical, Theme.Space.xSmall)
+    }
+}
+
+// MARK: - Host Keys Editor
+
+@objc(HostKeysEditorEntry)
+final class HostKeysEditorEntry: NSObject {
+    @objc(makeViewControllerWithIsMac:)
+    static func makeViewController(isMac: Bool) -> UIViewController {
+        let controller = UIHostingController(rootView: HostKeysEditorModal(initialIsMac: isMac))
+        controller.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .pageSheet
+        return controller
+    }
+}
+
+private struct HostKeysEditorModal: View {
+    let initialIsMac: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            HostKeysEditorView(initialIsMac: initialIsMac)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+        }
+    }
+}
+
+struct HostKeysEditorView: View {
+    @State private var isMac: Bool
+    @State private var specs: [HostKeySpec] = []
+    @State private var disabledIDs: Set<String> = []
+
+    init(initialIsMac: Bool = true) {
+        _isMac = State(initialValue: initialIsMac)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Picker("Computer type", selection: $isMac) {
+                    Text("Mac").tag(true)
+                    Text("Windows").tag(false)
+                }
+                .pickerStyle(.segmented)
+            } footer: {
+                SettingsFooter("Drag keys to reorder them in the host key bar, and turn off keys you don't need.")
+            }
+
+            Section("Keys") {
+                ForEach(specs, id: \.id) { spec in
+                    Toggle(isOn: toggleBinding(for: spec.id)) {
+                        HStack(spacing: Theme.Space.medium) {
+                            Image(systemName: spec.symbol)
+                                .frame(width: 24)
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                            Text(spec.label)
+                            if !spec.shortcutSummary.isEmpty {
+                                Spacer(minLength: Theme.Space.small)
+                                Text(spec.shortcutSummary)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(Color.settingsSecondaryText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color(uiColor: .tertiarySystemFill),
+                                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                        }
+                        .frame(minHeight: Theme.minimumTarget - Theme.Space.small)
+                    }
+                }
+                .onMove(perform: moveSpecs)
+            }
+
+            Section {
+                Button("Reset to Defaults", role: .destructive) {
+                    HostKeyCatalog.reset(forMac: isMac)
+                    withAnimation {
+                        reloadSpecs()
+                    }
+                }
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("Customize Host Keys")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            reloadSpecs()
+        }
+        .onChange(of: isMac) { _, _ in
+            reloadSpecs()
+        }
+    }
+
+    private func toggleBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { !disabledIDs.contains(id) },
+            set: { enabled in
+                if enabled {
+                    disabledIDs.remove(id)
+                } else {
+                    disabledIDs.insert(id)
+                }
+                persist()
+            }
+        )
+    }
+
+    private func moveSpecs(from source: IndexSet, to destination: Int) {
+        specs.move(fromOffsets: source, toOffset: destination)
+        persist()
+    }
+
+    private func reloadSpecs() {
+        specs = HostKeyCatalog.orderedSpecs(forMac: isMac)
+        disabledIDs = HostKeyCatalog.disabledIDs(forMac: isMac)
+    }
+
+    private func persist() {
+        HostKeyCatalog.save(orderedIDs: specs.map(\.id), disabledIDs: disabledIDs, forMac: isMac)
+    }
+}
+
+// MARK: - Per-Host Settings
+
+@objc(HostSettingsEntry)
+final class HostSettingsEntry: NSObject {
+    @objc(makeViewControllerWithHostUUID:hostName:hostPlatform:)
+    static func makeViewController(hostUUID: String, hostName: String, hostPlatform: String?) -> UIViewController {
+        let controller = UIHostingController(rootView: HostSettingsModal(hostUUID: hostUUID,
+                                                                         hostName: hostName,
+                                                                         hostPlatform: hostPlatform))
+        controller.modalPresentationStyle = UIDevice.current.userInterfaceIdiom == .pad ? .formSheet : .pageSheet
+        return controller
+    }
+}
+
+private struct HostSettingsModal: View {
+    let hostUUID: String
+    let hostName: String
+    let hostPlatform: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            HostSettingsView(hostUUID: hostUUID, hostName: hostName, hostPlatform: hostPlatform)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+        }
+    }
+}
+
+@MainActor
+@Observable
+private final class HostSettingsModel {
+    let hostUUID: String
+    let hostName: String
+    let hostPlatform: String?
+
+    var touchMode: String = "" { didSet { persistString(touchMode, key: HostOverridesStore.keyTouchMode) } }
+    var onScreenControls: Int = -1 { didSet { persistOnScreenControls() } }
+    var hostKeysVisibility: String = "" { didSet { persistString(hostKeysVisibility, key: HostOverridesStore.keyHostKeysVisibility) } }
+    var hostKeysPlacement: String = "" { didSet { persistString(hostKeysPlacement, key: HostOverridesStore.keyHostKeysPlacement) } }
+    var resolution: String = "" { didSet { persistString(resolution, key: HostOverridesStore.keyResolution) } }
+    var playAudioOnPC: Int = -1 { didSet { persistBool(playAudioOnPC, key: HostOverridesStore.keyPlayAudioOnPC) } }
+    var swapCmdCtrl: Int = -1 { didSet { persistBool(swapCmdCtrl, key: HostOverridesStore.keySwapCmdCtrl) } }
+    private(set) var hasOverrides = false
+
+    private var loaded = false
+
+    init(hostUUID: String, hostName: String, hostPlatform: String?) {
+        self.hostUUID = hostUUID
+        self.hostName = hostName
+        self.hostPlatform = hostPlatform
+        load()
+    }
+
+    func load() {
+        loaded = false
+        let dict = HostOverridesStore.dictionary(forHostUUID: hostUUID)
+
+        if let mode = dict[HostOverridesStore.keyTouchMode] as? String,
+           ["touchscreen", "touchpad"].contains(mode) {
+            touchMode = mode
+        } else {
+            touchMode = ""
+        }
+
+        if let osc = (dict[HostOverridesStore.keyOnScreenControls] as? NSNumber)?.intValue,
+           (0...3).contains(osc) {
+            onScreenControls = osc
+        } else {
+            onScreenControls = -1
+        }
+
+        if let visibility = dict[HostOverridesStore.keyHostKeysVisibility] as? String,
+           ["show", "hide"].contains(visibility) {
+            hostKeysVisibility = visibility
+        } else {
+            hostKeysVisibility = ""
+        }
+
+        if let placement = dict[HostOverridesStore.keyHostKeysPlacement] as? String,
+           ["bars", "bottom", "side"].contains(placement) {
+            hostKeysPlacement = placement
+        } else {
+            hostKeysPlacement = ""
+        }
+
+        if let res = dict[HostOverridesStore.keyResolution] as? String,
+           ["automatic", "1080p", "1440p", "4k"].contains(res) {
+            resolution = res
+        } else {
+            resolution = ""
+        }
+
+        if let audio = dict[HostOverridesStore.keyPlayAudioOnPC] as? NSNumber {
+            playAudioOnPC = audio.boolValue ? 1 : 0
+        } else {
+            playAudioOnPC = -1
+        }
+
+        if let swap = dict[HostOverridesStore.keySwapCmdCtrl] as? NSNumber {
+            swapCmdCtrl = swap.boolValue ? 1 : 0
+        } else {
+            swapCmdCtrl = -1
+        }
+
+        hasOverrides = HostOverridesStore.hasOverrides(hostUUID: hostUUID)
+        loaded = true
+    }
+
+    func resetToDefaults() {
+        HostOverridesStore.clearOverrides(hostUUID: hostUUID)
+        load()
+    }
+
+    private func persistString(_ value: String, key: String) {
+        guard loaded else { return }
+        HostOverridesStore.update(hostUUID: hostUUID) { entry in
+            if value.isEmpty {
+                entry.removeValue(forKey: key)
+            } else {
+                entry[key] = value
+            }
+        }
+        hasOverrides = HostOverridesStore.hasOverrides(hostUUID: hostUUID)
+    }
+
+    private func persistOnScreenControls() {
+        guard loaded else { return }
+        HostOverridesStore.update(hostUUID: hostUUID) { entry in
+            if onScreenControls < 0 {
+                entry.removeValue(forKey: HostOverridesStore.keyOnScreenControls)
+            } else {
+                entry[HostOverridesStore.keyOnScreenControls] = onScreenControls
+            }
+        }
+        hasOverrides = HostOverridesStore.hasOverrides(hostUUID: hostUUID)
+    }
+
+    private func persistBool(_ value: Int, key: String) {
+        guard loaded else { return }
+        HostOverridesStore.update(hostUUID: hostUUID) { entry in
+            if value < 0 {
+                entry.removeValue(forKey: key)
+            } else {
+                entry[key] = (value != 0)
+            }
+        }
+        hasOverrides = HostOverridesStore.hasOverrides(hostUUID: hostUUID)
+    }
+}
+
+struct HostSettingsView: View {
+    let hostUUID: String
+    let hostName: String
+    let hostPlatform: String?
+
+    @State private var model: HostSettingsModel
+
+    init(hostUUID: String, hostName: String, hostPlatform: String?) {
+        self.hostUUID = hostUUID
+        self.hostName = hostName
+        self.hostPlatform = hostPlatform
+        _model = State(initialValue: HostSettingsModel(hostUUID: hostUUID,
+                                                       hostName: hostName,
+                                                       hostPlatform: hostPlatform))
+    }
+
+    private var isExplicitMac: Bool {
+        hostPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "macos"
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Touch Mode", selection: $model.touchMode) {
+                    Text("Use Global").tag("")
+                    Text("Touchscreen").tag("touchscreen")
+                    Text("Touchpad").tag("touchpad")
+                }
+                .settingsPickerValue()
+
+                Picker("On-Screen Controls", selection: $model.onScreenControls) {
+                    Text("Use Global").tag(-1)
+                    Text("Off").tag(0)
+                    Text("Automatic").tag(1)
+                    Text("Simple").tag(2)
+                    Text("Full").tag(3)
+                }
+                .settingsPickerValue()
+            } header: {
+                Text("Input")
+                    .foregroundStyle(Color.settingsSecondaryText)
+            } footer: {
+                SettingsFooter("Settings chosen here override the global defaults whenever you stream from this computer.")
+            }
+
+            Section {
+                Picker("Host Keys", selection: $model.hostKeysVisibility) {
+                    Text("Use Global").tag("")
+                    Text("Show").tag("show")
+                    Text("Hide").tag("hide")
+                }
+                .settingsPickerValue()
+
+                Picker("Host Keys Placement", selection: $model.hostKeysPlacement) {
+                    Text("Use Global").tag("")
+                    Text("In the Black Bars").tag("bars")
+                    Text("Bar Along the Bottom").tag("bottom")
+                    Text("Bar Down the Side").tag("side")
+                }
+                .settingsPickerValue()
+                .disabled(model.hostKeysVisibility == "hide")
+            }
+
+            Section {
+                Picker("Resolution", selection: $model.resolution) {
+                    Text("Use Global").tag("")
+                    Text("Automatic").tag("automatic")
+                    Text("1080p").tag("1080p")
+                    Text("1440p").tag("1440p")
+                    Text("4K").tag("4k")
+                }
+                .settingsPickerValue()
+
+                Picker("Play Audio on Computer", selection: $model.playAudioOnPC) {
+                    Text("Use Global").tag(-1)
+                    Text("On").tag(1)
+                    Text("Off").tag(0)
+                }
+                .settingsPickerValue()
+            } header: {
+                Text("Video and Audio")
+                    .foregroundStyle(Color.settingsSecondaryText)
+            }
+
+            Section {
+                Picker("Swap Command & Control", selection: $model.swapCmdCtrl) {
+                    Text("Use Global").tag(-1)
+                    Text("On").tag(1)
+                    Text("Off").tag(0)
+                }
+                .settingsPickerValue()
+            } footer: {
+                SettingsFooter(isExplicitMac
+                               ? "Only applies to Windows and other non-Mac computers. This computer reports macOS, so Command and Control are not swapped."
+                               : "Applies to Windows and other non-Mac computers. Swaps Command and Control on hardware keyboards.")
+            }
+
+            Section {
+                Button("Reset to Global Defaults", role: .destructive) {
+                    model.resetToDefaults()
+                }
+                .disabled(!model.hasOverrides)
+            }
+        }
+        .navigationTitle(hostName.isEmpty ? "Host Settings" : hostName)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            model.load()
+        }
     }
 }

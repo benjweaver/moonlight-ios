@@ -748,6 +748,21 @@ static NSMutableSet* hostList;
         [self testNetwork];
     }]];
 
+    __weak typeof(self) weakSelf = self;
+    UIAction* hostSettings = [UIAction actionWithTitle:@"Host Settings…"
+                                                 image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                                            identifier:nil
+                                               handler:^(__kindof UIAction* action) {
+        UIViewController* settingsVC = [HostSettingsEntry makeViewControllerWithHostUUID:host.uuid
+                                                                                hostName:host.name
+                                                                            hostPlatform:host.hostPlatform];
+        [[weakSelf activeViewController] presentViewController:settingsVC animated:YES completion:nil];
+    }];
+    if ([HostOverridesStore hasOverridesWithHostUUID:host.uuid]) {
+        hostSettings.subtitle = @"Customized";
+    }
+    [primary addObject:hostSettings];
+
     if (host.state != StateOnline) {
         [help addObject:[UIAction actionWithTitle:@"Connection Help" image:[UIImage systemImageNamed:@"questionmark.circle"] identifier:nil handler:^(__kindof UIAction* action) {
             [Utils launchUrl:kTroubleshootingURL];
@@ -983,6 +998,8 @@ static NSMutableSet* hostList;
 - (void) prepareToStreamApp:(TemporaryApp *)app {
     _streamConfig = [[StreamConfiguration alloc] init];
     _streamConfig.host = app.host.activeAddress;
+    _streamConfig.hostUUID = app.host.uuid;
+    _streamConfig.hostName = app.host.name;
     _streamConfig.httpsPort = app.host.httpsPort;
     _streamConfig.appID = app.id;
     _streamConfig.appName = app.name;
@@ -1018,6 +1035,16 @@ static NSMutableSet* hostList;
         _streamConfig.height = storedHeight;
     }
 #else
+    CGSize resolutionOverride = [HostOverridesStore effectiveResolutionOverrideWithHostUUID:app.host.uuid];
+    if (resolutionOverride.width < 0 || resolutionOverride.height < 0) {
+        automaticSize = YES;
+    }
+    else if (resolutionOverride.width > 0 && resolutionOverride.height > 0) {
+        storedWidth = (int)resolutionOverride.width;
+        storedHeight = (int)resolutionOverride.height;
+        automaticSize = NO;
+    }
+
     UIWindow* window = [self streamWindow];
     UIScreen* screen = window.windowScene.screen;
     if (screen != nil) {
@@ -1028,7 +1055,10 @@ static NSMutableSet* hostList;
     }
     if (automaticSize && window != nil) {
         BOOL landscapeLock = [[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.landscapeLock];
-        CGSize size = [AutoStreamSize pixelSizeWithWindow:window hostPlatform:app.host.hostPlatform landscape:landscapeLock];
+        CGSize size = [AutoStreamSize pixelSizeWithWindow:window
+                                             hostPlatform:app.host.hostPlatform
+                                                 hostUUID:app.host.uuid
+                                                landscape:landscapeLock];
         _streamConfig.width = (int)size.width;
         _streamConfig.height = (int)size.height;
     }
@@ -1064,14 +1094,22 @@ static NSMutableSet* hostList;
 #endif
 
     _streamConfig.bitRate = [streamSettings.bitrate intValue];
-#if !TARGET_OS_TV
-    // Automatic unless set by hand: the bitrate suggested for the size and rate the stream really has
-    _streamConfig.bitRate = (int)[SettingsBitrate streamKbpsForWidth:_streamConfig.width
-                                                              height:_streamConfig.height
-                                                           frameRate:_streamConfig.frameRate];
-#endif
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
+#if !TARGET_OS_TV
+    NSInteger bitrateOverride = [HostOverridesStore effectiveBitrateKbpsWithHostUUID:app.host.uuid];
+    if (bitrateOverride > 0) {
+        _streamConfig.bitRate = (int)bitrateOverride;
+    }
+    else {
+        // Automatic unless set by hand: the bitrate suggested for the size and rate the stream really has
+        _streamConfig.bitRate = (int)[SettingsBitrate streamKbpsForWidth:_streamConfig.width
+                                                                  height:_streamConfig.height
+                                                               frameRate:_streamConfig.frameRate];
+    }
+    _streamConfig.playAudioOnPC = [HostOverridesStore effectivePlayAudioOnPCWithHostUUID:app.host.uuid
+                                                                           globalDefault:streamSettings.playAudioOnPC];
+#endif
     _streamConfig.useFramePacing = streamSettings.useFramePacing;
     _streamConfig.swapABXYButtons = streamSettings.swapABXYButtons;
 

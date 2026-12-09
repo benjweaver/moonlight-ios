@@ -363,8 +363,20 @@ final class SettingsModel {
 
     // Touch and pointer
     var touchscreen = false { didSet { if touchscreen != oldValue { save() } } }
+    var touchpadSensitivity: Double = 1.0 {
+        didSet {
+            guard loaded, touchpadSensitivity != oldValue else { return }
+            UserDefaults.standard.set(touchpadSensitivity, forKey: StreamPreferenceKeys.touchpadSensitivity)
+        }
+    }
     var pencilAsPen = true { didSet { if pencilAsPen != oldValue { save() } } }
     var swipeGestures: SwipeGesturesChoice = .off { didSet { if swipeGestures != oldValue { save() } } }
+    var swapCmdCtrlOnWindows = false {
+        didSet {
+            guard loaded, swapCmdCtrlOnWindows != oldValue else { return }
+            UserDefaults.standard.set(swapCmdCtrlOnWindows, forKey: StreamPreferenceKeys.swapCmdCtrlOnWindows)
+        }
+    }
     /// Stored inverted, as StreamPreferenceKeys.hostKeysHidden.
     var hostKeysShown = true {
         didSet {
@@ -408,6 +420,12 @@ final class SettingsModel {
     // Advanced
     var optimizeGames = true { didSet { if optimizeGames != oldValue { save() } } }
     var statsOverlay = false { didSet { if statsOverlay != oldValue { save() } } }
+    var quickResumeOnReturn = true {
+        didSet {
+            guard loaded, quickResumeOnReturn != oldValue else { return }
+            UserDefaults.standard.set(quickResumeOnReturn, forKey: StreamPreferenceKeys.quickResumeOnReturn)
+        }
+    }
     var x1Mouse = false { didSet { if x1Mouse != oldValue { save() } } }
 
     // What the device can do, measured once like the old screen's viewDidLoad
@@ -598,8 +616,10 @@ final class SettingsModel {
         hdr = canShowHDR && (settings?.enableHdr ?? false)
         smoothestVideo = settings?.useFramePacing ?? false
         touchscreen = settings?.absoluteTouchMode ?? false
+        touchpadSensitivity = Double(HostOverridesStore.effectiveTouchpadSensitivity())
         pencilAsPen = settings?.pencilAsPen ?? true
         swipeGestures = SwipeGesturesChoice(rawValue: settings?.swipeGestures ?? 0) ?? .off
+        swapCmdCtrlOnWindows = UserDefaults.standard.bool(forKey: StreamPreferenceKeys.swapCmdCtrlOnWindows)
         onScreenControls = OnScreenControlsChoice(rawValue: settings?.onscreenControls?.intValue ?? 1) ?? .automatic
         multiController = settings?.multiController ?? true
         swapButtons = settings?.swapABXYButtons ?? false
@@ -607,6 +627,7 @@ final class SettingsModel {
         playAudioOnComputer = settings?.playAudioOnPC ?? false
         optimizeGames = settings?.optimizeGames ?? true
         statsOverlay = settings?.statsOverlay ?? false
+        quickResumeOnReturn = HostOverridesStore.quickResumeEnabled()
         x1Mouse = settings?.btMouseSupport ?? false
 
         hostKeysShown = !UserDefaults.standard.bool(forKey: StreamPreferenceKeys.hostKeysHidden)

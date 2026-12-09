@@ -9,6 +9,8 @@
 @interface StreamConfiguration : NSObject
 
 @property NSString* host;
+@property (nullable) NSString* hostUUID;
+@property (nullable) NSString* hostName;
 @property unsigned short httpsPort;
 @property NSString* appVersion;
 @property NSString* gfeVersion;

@@ -17,7 +17,10 @@ struct KeyEvent {
 };
 
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4));
++ (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down swapCmdCtrl:(BOOL)swapCmdCtrl API_AVAILABLE(ios(13.4));
 + (BOOL)sendKeyEvent:(UIKey*)key down:(BOOL)down API_AVAILABLE(ios(13.4));
++ (BOOL)sendKeyEvent:(UIKey*)key down:(BOOL)down swapCmdCtrl:(BOOL)swapCmdCtrl API_AVAILABLE(ios(13.4));
 + (struct KeyEvent) translateKeyEvent:(unichar) inputChar withModifierFlags:(UIKeyModifierFlags)modifierFlags;
++ (struct KeyEvent) translateKeyEvent:(unichar) inputChar withModifierFlags:(UIKeyModifierFlags)modifierFlags swapCmdCtrl:(BOOL)swapCmdCtrl;
 
 @end

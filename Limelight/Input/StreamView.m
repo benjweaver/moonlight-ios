@@ -80,7 +80,7 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
     
-    NSDictionary<NSString *, NSNumber *> *dictCodes;
+    dispatch_queue_t keyboardQueue;
     
 #if !TARGET_OS_TV
     // Native touch and pen input (requires host support)
@@ -103,6 +103,18 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     NSUInteger keyboardTapGeneration; // Cancels a pending three-finger tap
     CFTimeInterval fourFingerTapStart;  // When four fingers came down; 0 when they aren't
     BOOL fourFingerTapCancelled;      // The system took the touches, so it wasn't a tap
+    CGFloat touchpadSensitivity;
+    BOOL swapCmdCtrlOnWindows;
+    CGPoint lastDirectTouchLocation;
+    BOOL hasLastDirectTouchLocation;
+    dispatch_queue_t clipboardQueue;
+    NSMutableArray<StreamKeyboardKeyButton*>* toolbarModifierButtons;
+    UIButton* keyboardPageButton;
+    NSInteger keyboardPageIndex;
+    NSTimer* toolbarRepeatDelayTimer;
+    NSTimer* toolbarRepeatFireTimer;
+    short repeatingToolbarKeyCode;
+    BOOL toolbarRepeatDidFire;
 #endif
 }
 
@@ -119,19 +131,26 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
     
 #if !TARGET_OS_TV
-    absoluteTouchMode = settings.absoluteTouchMode;
+    absoluteTouchMode = [HostOverridesStore effectiveAbsoluteTouchModeWithHostUUID:streamConfig.hostUUID globalDefault:settings.absoluteTouchMode];
     pencilAsPen = settings.pencilAsPen;
     swipeGestures = settings.swipeGestures;
+    touchpadSensitivity = [HostOverridesStore effectiveTouchpadSensitivity];
+    swapCmdCtrlOnWindows = [HostOverridesStore effectiveSwapCmdCtrlOnWindowsWithHostUUID:streamConfig.hostUUID];
+    clipboardQueue = dispatch_queue_create("com.moonlight.ClipboardPaste", DISPATCH_QUEUE_SERIAL);
+    toolbarModifierButtons = [NSMutableArray array];
     nativeFingerIds = [NSMapTable strongToStrongObjectsMapTable];
     lastFingerPoints = [NSMapTable strongToStrongObjectsMapTable];
 #endif
     
     keysDown = [[NSMutableSet alloc] init];
+    keyboardQueue = dispatch_queue_create("com.moonlight.KeyboardInput",
+                                          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     keyInputField = [[KeyboardInputField alloc] initWithFrame:CGRectZero];
     [keyInputField setKeyboardType:UIKeyboardTypeDefault];
     [keyInputField setAutocorrectionType:UITextAutocorrectionTypeNo];
     [keyInputField setAutocapitalizationType:UITextAutocapitalizationTypeNone];
     [keyInputField setSpellCheckingType:UITextSpellCheckingTypeNo];
+    [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
     [self addSubview:keyInputField];
     
 #if TARGET_OS_TV
@@ -139,11 +158,11 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
 #else
     // iOS uses RelativeTouchHandler or AbsoluteTouchHandler depending on user preference
-    self->touchHandler = [self makeTouchHandlerForAbsoluteMode:settings.absoluteTouchMode];
+    self->touchHandler = [self makeTouchHandlerForAbsoluteMode:absoluteTouchMode];
     
     onScreenControls = [[OnScreenControls alloc] initWithView:self controllerSup:controllerSupport streamConfig:streamConfig];
     onScreenControls.delegate = self;
-    OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
+    OnScreenControlsLevel level = (OnScreenControlsLevel)[HostOverridesStore effectiveOnScreenControlsWithHostUUID:streamConfig.hostUUID globalDefault:[settings.onscreenControls integerValue]];
     Log(LOG_I, @"Initializing on-screen controls level: %d", (int)level);
     [onScreenControls initializeWithConfiguredLevel:level];
     
@@ -384,11 +403,86 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         absoluteHandler.swipeGestures = swipeGestures;
         return absoluteHandler;
     }
-    return [[RelativeTouchHandler alloc] initWithView:self];
+    RelativeTouchHandler* relativeHandler = [[RelativeTouchHandler alloc] initWithView:self];
+    relativeHandler.swipeGestures = swipeGestures;
+    relativeHandler.pointerSensitivity = touchpadSensitivity > 0 ? touchpadSensitivity : 1.0;
+    return relativeHandler;
 }
 
 - (BOOL)isAbsoluteTouchMode {
     return absoluteTouchMode;
+}
+
+- (void)setTouchpadSensitivity:(CGFloat)sensitivity {
+    touchpadSensitivity = MAX(0.4, MIN(2.5, sensitivity));
+    if ([touchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        ((RelativeTouchHandler*)touchHandler).pointerSensitivity = touchpadSensitivity;
+    }
+}
+
+- (void)setSwapCmdCtrlOnWindows:(BOOL)swap {
+    swapCmdCtrlOnWindows = swap;
+}
+
+- (BOOL)effectiveSwapCmdCtrl {
+    BOOL isMac = hostConfig.hostPlatform != nil && [hostConfig.hostPlatform caseInsensitiveCompare:@"macos"] == NSOrderedSame;
+    return !isMac && swapCmdCtrlOnWindows;
+}
+
+- (BOOL)hasLastDirectTouchPoint {
+    return hasLastDirectTouchLocation;
+}
+
+- (CGPoint)lastDirectTouchPoint {
+    return lastDirectTouchLocation;
+}
+
+- (BOOL)pasteFromDeviceClipboard {
+    NSString* raw = [UIPasteboard generalPasteboard].string;
+    if (raw == nil || raw.length == 0) {
+        if ([interactionDelegate respondsToSelector:@selector(streamViewDidAttemptClipboardPaste:)]) {
+            [interactionDelegate streamViewDidAttemptClipboardPaste:NO];
+        }
+        return NO;
+    }
+    NSString* normalized = [[raw stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+                            stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    NSArray<NSString*>* lines = [normalized componentsSeparatedByString:@"\n"];
+    if (clipboardQueue == nil) {
+        clipboardQueue = dispatch_queue_create("com.moonlight.ClipboardPaste", DISPATCH_QUEUE_SERIAL);
+    }
+    dispatch_async(clipboardQueue, ^{
+        for (NSUInteger lineIdx = 0; lineIdx < lines.count; lineIdx++) {
+            NSString* line = lines[lineIdx];
+            NSUInteger pos = 0;
+            while (pos < line.length) {
+                NSUInteger len = MIN((NSUInteger)120, line.length - pos);
+                // Respect surrogate pairs and keep UTF-8 payload safely under packet limits
+                NSRange range = [line rangeOfComposedCharacterSequencesForRange:NSMakeRange(pos, len)];
+                NSString* chunk = [line substringWithRange:range];
+                while (chunk.length > 1 && [chunk lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 480) {
+                    range = [line rangeOfComposedCharacterSequencesForRange:NSMakeRange(pos, range.length / 2)];
+                    chunk = [line substringWithRange:range];
+                }
+                const char* utf8 = [chunk UTF8String];
+                if (utf8 != NULL) {
+                    LiSendUtf8TextEvent(utf8, (unsigned int)strlen(utf8));
+                    usleep(8 * 1000);
+                }
+                pos = NSMaxRange(range);
+            }
+            if (lineIdx + 1 < lines.count) {
+                LiSendKeyboardEvent(0x0D, KEY_ACTION_DOWN, 0);
+                usleep(20 * 1000);
+                LiSendKeyboardEvent(0x0D, KEY_ACTION_UP, 0);
+                usleep(12 * 1000);
+            }
+        }
+    });
+    if ([interactionDelegate respondsToSelector:@selector(streamViewDidAttemptClipboardPaste:)]) {
+        [interactionDelegate streamViewDidAttemptClipboardPaste:YES];
+    }
+    return YES;
 }
 
 // Switches between Touchscreen (absolute) and Touchpad (relative) while streaming. Whatever the
@@ -406,6 +500,9 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     // The mouse-emulating handler: a touch cancel with no touches left makes either one
     // release a held button (a touchpad drag, or a touchscreen press or long-press right
     // click) and stop its timers, so nothing new is pressed later
+    if ([touchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        [(RelativeTouchHandler*)touchHandler stopInertia];
+    }
     [touchHandler touchesCancelled:[NSSet set] withEvent:nil];
     
     absoluteTouchMode = absolute;
@@ -502,18 +599,34 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     [self closeKeyboard];
     [self cancelAllNativeTouches];
     [touchHandler touchesCancelled:[NSSet set] withEvent:nil];
+    if ([touchHandler isKindOfClass:[RelativeTouchHandler class]]) {
+        [(RelativeTouchHandler*)touchHandler stopInertia];
+    }
     [onScreenControls tearDown];
+    [toolbarModifierButtons removeAllObjects];
+    keyboardPageButton = nil;
+    keyInputField.delegate = nil;
+    [keyInputField removeFromSuperview];
+    keyInputField = nil;
+    x1mouse.delegate = nil;
+    x1mouse = nil;
+    [nativeFingerIds removeAllObjects];
+    [lastFingerPoints removeAllObjects];
     // Both hold this view, so letting them go lets the view go
     touchHandler = nil;
     onScreenControls = nil;
 }
 
 - (void)closeKeyboard {
+#if !TARGET_OS_TV
+    [self stopToolbarKeyRepeat];
+#endif
     if (isInputingText) {
         // Ending editing lets go of any modifier held on the keyboard bar
         [keyInputField resignFirstResponder];
         isInputingText = false;
     }
+    [self releaseHeldSoftwareKeys];
 }
 
 #pragma mark - The video layer
@@ -969,19 +1082,22 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
                 CGPoint leaveLocation;
                 [self normalizeLocation:[gesture locationInView:self] into:&leaveLocation];
                 NSUInteger generation = ++penHoverGeneration;
+                __weak StreamView* weakSelf = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(PEN_HOVER_LEAVE_DELAY * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
-                    if (generation != self->penHoverGeneration || self->activePenTouch != nil || self->penHovering) {
+                    StreamView* strongSelf = weakSelf;
+                    if (strongSelf == nil || generation != strongSelf->penHoverGeneration ||
+                        strongSelf->activePenTouch != nil || strongSelf->penHovering) {
                         return;
                     }
                     
                     // A squeeze while hovering holds the button, so let go of it
-                    if (self->penSecondaryArmed) {
-                        self->penSecondaryArmed = NO;
-                        LiSendPenEvent(LI_TOUCH_EVENT_BUTTON_ONLY, [self currentPenTool], 0,
+                    if (strongSelf->penSecondaryArmed) {
+                        strongSelf->penSecondaryArmed = NO;
+                        LiSendPenEvent(LI_TOUCH_EVENT_BUTTON_ONLY, [strongSelf currentPenTool], 0,
                                        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
                     }
-                    LiSendPenEvent(LI_TOUCH_EVENT_HOVER_LEAVE, [self currentPenTool], 0, leaveLocation.x, leaveLocation.y,
+                    LiSendPenEvent(LI_TOUCH_EVENT_HOVER_LEAVE, [strongSelf currentPenTool], 0, leaveLocation.x, leaveLocation.y,
                                    0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN, LI_TILT_UNKNOWN);
                 });
             }
@@ -1094,6 +1210,19 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 #endif
     
     if (touches.count > 0) {
+#if !TARGET_OS_TV
+        UITouch* primaryDirect = nil;
+        for (UITouch* touch in touches) {
+            if (touch.type == UITouchTypeDirect) {
+                primaryDirect = touch;
+                break;
+            }
+        }
+        if (primaryDirect != nil) {
+            lastDirectTouchLocation = [primaryDirect locationInView:self];
+            hasLastDirectTouchLocation = YES;
+        }
+#endif
         // We still inform the touch handler even if we're going trigger the
         // keyboard activation gesture. This is important to ensure the touch
         // handler has a consistent view of touch events to correctly suppress
@@ -1128,9 +1257,11 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         [self toggleKeyboard];
 #else
         NSUInteger generation = ++keyboardTapGeneration;
+        __weak StreamView* weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(THREE_FINGER_TAP_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (generation == self->keyboardTapGeneration) {
-                [self toggleKeyboard];
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf != nil && generation == strongSelf->keyboardTapGeneration) {
+                [strongSelf toggleKeyboard];
             }
         });
 #endif
@@ -1140,6 +1271,9 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 - (void)toggleKeyboard {
     if (isInputingText) {
         Log(LOG_D, @"Closing the keyboard");
+#if !TARGET_OS_TV
+        [self stopToolbarKeyRepeat];
+#endif
         [keyInputField resignFirstResponder];
         isInputingText = false;
     } else {
@@ -1148,40 +1282,72 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         keyInputField.delegate = self;
         keyInputField.text = @"0";
 #if !TARGET_OS_TV
-        // The bar above the keyboard holds the keys a touch keyboard lacks
+        [self stopToolbarKeyRepeat];
+        [toolbarModifierButtons removeAllObjects];
+        keyboardPageIndex = 0;
+
         SEL clicked = @selector(toolbarButtonClicked:);
-        UIButton* doneKey = [self createKeyWithSymbol:@"keyboard.chevron.compact.down" imageNamed:nil label:@"Done" action:clicked keyCode:0x00 isToggleable:NO];
-        NSArray<UIButton*>* keys;
+        UIButton* doneKey = [self createKeyWithSymbol:@"keyboard.chevron.compact.down" imageNamed:nil label:@"Done" action:clicked keyCode:0x00 isToggleable:NO repeatable:NO];
+        UIButton* pasteKey = [StreamKeyboardBar makeKeyWithSymbolName:@"doc.on.clipboard" imageName:nil label:@"Paste from Device Clipboard"];
+        [pasteKey addTarget:self action:@selector(pasteFromDeviceClipboard) forControlEvents:UIControlEventTouchUpInside];
+
+        UIButton* pageKey = [StreamKeyboardBar makeTextKeyWithTitle:@"Nav" label:@"Switch keyboard bar page"];
+        [pageKey addTarget:self action:@selector(cycleKeyboardToolbarPage) forControlEvents:UIControlEventTouchUpInside];
+        keyboardPageButton = pageKey;
+
+        NSArray<UIButton*>* modifierPage;
         BOOL isMac = hostConfig.hostPlatform != nil && [hostConfig.hostPlatform caseInsensitiveCompare:@"macos"] == NSOrderedSame;
         if (isMac) {
             // A Mac's own modifier keys, in the order of its keyboard. The key codes are the same:
             // the host maps the Windows key to Command and Alt to Option.
-            keys = @[
-                [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO],
-                [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO],
-                [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES],
-                [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES],
-                [self createKeyWithSymbol:@"option" imageNamed:nil label:@"Option" action:clicked keyCode:0xA4 isToggleable:YES],
-                [self createKeyWithSymbol:@"command" imageNamed:nil label:@"Command" action:clicked keyCode:0x5B isToggleable:YES],
-                [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Forward Delete" action:clicked keyCode:0x2E isToggleable:NO],
+            modifierPage = @[
+                [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO repeatable:NO],
+                [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO repeatable:NO],
+                [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"option" imageNamed:nil label:@"Option" action:clicked keyCode:0xA4 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"command" imageNamed:nil label:@"Command" action:clicked keyCode:0x5B isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Forward Delete" action:clicked keyCode:0x2E isToggleable:NO repeatable:YES],
             ];
         }
         else {
-            // Windows's keys, in the order of its keyboard. Only the Windows logo has no symbol.
-            keys = @[
-                [self createKeyWithSymbol:nil imageNamed:@"WindowsIcon.png" label:@"Windows" action:clicked keyCode:0x5B isToggleable:YES],
-                [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO],
-                [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO],
-                [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES],
-                [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES],
-                [self createKeyWithSymbol:@"alt" imageNamed:nil label:@"Alt" action:clicked keyCode:0xA4 isToggleable:YES],
-                [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Delete" action:clicked keyCode:0x2E isToggleable:NO],
+            modifierPage = @[
+                [self createKeyWithSymbol:nil imageNamed:@"WindowsIcon.png" label:@"Windows" action:clicked keyCode:0x5B isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO repeatable:NO],
+                [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO repeatable:NO],
+                [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"alt" imageNamed:nil label:@"Alt" action:clicked keyCode:0xA4 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Delete" action:clicked keyCode:0x2E isToggleable:NO repeatable:YES],
             ];
         }
-        keyInputField.inputAccessoryView = [StreamKeyboardBar makeBarWithDoneKey:doneKey keys:keys width:self.bounds.size.width];
+
+        NSArray<UIButton*>* navPage = @[
+            [self createKeyWithSymbol:@"arrow.left" imageNamed:nil label:@"Left Arrow" action:clicked keyCode:0x25 isToggleable:NO repeatable:YES],
+            [self createKeyWithSymbol:@"arrow.down" imageNamed:nil label:@"Down Arrow" action:clicked keyCode:0x28 isToggleable:NO repeatable:YES],
+            [self createKeyWithSymbol:@"arrow.up" imageNamed:nil label:@"Up Arrow" action:clicked keyCode:0x26 isToggleable:NO repeatable:YES],
+            [self createKeyWithSymbol:@"arrow.right" imageNamed:nil label:@"Right Arrow" action:clicked keyCode:0x27 isToggleable:NO repeatable:YES],
+            [self createTextKeyWithTitle:@"Home" label:@"Home" action:clicked keyCode:0x24],
+            [self createTextKeyWithTitle:@"End" label:@"End" action:clicked keyCode:0x23],
+            [self createTextKeyWithTitle:@"PgUp" label:@"Page Up" action:clicked keyCode:0x21],
+            [self createTextKeyWithTitle:@"PgDn" label:@"Page Down" action:clicked keyCode:0x22],
+        ];
+
+        NSMutableArray<UIButton*>* fnPage = [NSMutableArray array];
+        for (int f = 1; f <= 12; f++) {
+            NSString* label = [NSString stringWithFormat:@"F%d", f];
+            [fnPage addObject:[self createTextKeyWithTitle:label label:label action:clicked keyCode:(0x70 + (f - 1))]];
+        }
+        [fnPage addObject:[self createTextKeyWithTitle:@"Ins" label:@"Insert" action:clicked keyCode:0x2D]];
+        [fnPage addObject:[self createTextKeyWithTitle:@"PrtSc" label:@"Print Screen" action:clicked keyCode:0x2A]];
+
+        keyInputField.inputAccessoryView = [StreamKeyboardBar makeMultiPageBarWithDoneKey:doneKey
+                                                                                 pasteKey:pasteKey
+                                                                                  pageKey:pageKey
+                                                                                    pages:@[modifierPage, navPage, fnPage]
+                                                                                    width:self.bounds.size.width];
 #endif
         [keyInputField becomeFirstResponder];
-        [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
         
         // Undo causes issues for our state management, so turn it off
         [keyInputField.undoManager disableUndoRegistration];
@@ -1190,50 +1356,226 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     }
 }
 
+- (dispatch_queue_t)ensureKeyboardQueue {
+    if (keyboardQueue == nil) {
+        keyboardQueue = dispatch_queue_create("com.moonlight.KeyboardInput",
+                                              dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    }
+    return keyboardQueue;
+}
+
+- (void)releaseHeldSoftwareKeys {
 #if !TARGET_OS_TV
-- (UIButton *)createKeyWithSymbol:(NSString *)symbolName imageNamed:(NSString *)imageName label:(NSString *)label action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable {
-    UIButton *button = [StreamKeyboardBar makeKeyWithSymbolName:symbolName imageName:imageName label:label];
+    for (StreamKeyboardKeyButton* modBtn in toolbarModifierButtons) {
+        modBtn.modifierState = 0;
+        objc_setAssociatedObject(modBtn, "modifierState", @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+#endif
+    if (keysDown.count == 0) {
+        return;
+    }
+    NSArray<NSNumber*>* keysToRelease = [keysDown allObjects];
+    [keysDown removeAllObjects];
+    dispatch_async([self ensureKeyboardQueue], ^{
+        for (NSNumber* keyCode in keysToRelease) {
+            LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
+        }
+    });
+}
+
+#if !TARGET_OS_TV
+- (UIButton *)createKeyWithSymbol:(NSString *)symbolName imageNamed:(NSString *)imageName label:(NSString *)label action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable repeatable:(BOOL)repeatable {
+    StreamKeyboardKeyButton *button = [StreamKeyboardBar makeKeyWithSymbolName:symbolName imageName:imageName label:label];
+    return [self configureToolbarButton:button action:action keyCode:keyCode isToggleable:isToggleable repeatable:repeatable];
+}
+
+- (UIButton *)createTextKeyWithTitle:(NSString *)title label:(NSString *)label action:(SEL)action keyCode:(NSInteger)keyCode {
+    StreamKeyboardKeyButton *button = [StreamKeyboardBar makeTextKeyWithTitle:title label:label];
+    return [self configureToolbarButton:button action:action keyCode:keyCode isToggleable:NO repeatable:NO];
+}
+
+- (UIButton *)configureToolbarButton:(StreamKeyboardKeyButton *)button action:(SEL)action keyCode:(NSInteger)keyCode isToggleable:(BOOL)isToggleable repeatable:(BOOL)repeatable {
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    if (repeatable && keyCode != 0) {
+        [button addTarget:self action:@selector(toolbarKeyTouchDown:) forControlEvents:UIControlEventTouchDown];
+        [button addTarget:self action:@selector(stopToolbarKeyRepeat) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    }
     objc_setAssociatedObject(button, "keyCode", @(keyCode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(button, "isToggleable", @(isToggleable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(button, "isOn", @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, "modifierState", @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (isToggleable) {
+        [toolbarModifierButtons addObject:button];
+    }
     return button;
+}
+
+- (void)cycleKeyboardToolbarPage {
+    keyboardPageIndex = (keyboardPageIndex + 1) % 3;
+    if (keyInputField.inputAccessoryView != nil) {
+        [StreamKeyboardBar setPage:keyboardPageIndex in:keyInputField.inputAccessoryView];
+    }
+    if ([keyboardPageButton isKindOfClass:[UIButton class]]) {
+        NSString* nextTitle = keyboardPageIndex == 0 ? @"Nav" : (keyboardPageIndex == 1 ? @"Fn" : @"Keys");
+        UIButtonConfiguration* cfg = keyboardPageButton.configuration;
+        cfg.title = nextTitle;
+        keyboardPageButton.configuration = cfg;
+    }
+}
+
+- (void)toolbarKeyTouchDown:(UIButton *)sender {
+    [self stopToolbarKeyRepeat];
+    short keyCode = [objc_getAssociatedObject(sender, "keyCode") shortValue];
+    if (keyCode == 0) {
+        return;
+    }
+    repeatingToolbarKeyCode = keyCode;
+    toolbarRepeatDidFire = NO;
+    toolbarRepeatDelayTimer = [NSTimer scheduledTimerWithTimeInterval:0.35
+                                                               target:self
+                                                             selector:@selector(beginToolbarRepeatFire)
+                                                             userInfo:nil
+                                                              repeats:NO];
+}
+
+- (void)beginToolbarRepeatFire {
+    toolbarRepeatDelayTimer = nil;
+    if (repeatingToolbarKeyCode == 0) {
+        return;
+    }
+    toolbarRepeatDidFire = YES;
+    [self sendTapKeyCode:repeatingToolbarKeyCode];
+    toolbarRepeatFireTimer = [NSTimer scheduledTimerWithTimeInterval:0.065
+                                                              target:self
+                                                            selector:@selector(fireRepeatingToolbarKey)
+                                                            userInfo:nil
+                                                             repeats:YES];
+}
+
+- (void)fireRepeatingToolbarKey {
+    if (repeatingToolbarKeyCode == 0) {
+        [self stopToolbarKeyRepeat];
+        return;
+    }
+    [self sendTapKeyCode:repeatingToolbarKeyCode];
+}
+
+- (void)stopToolbarKeyRepeat {
+    [toolbarRepeatDelayTimer invalidate];
+    toolbarRepeatDelayTimer = nil;
+    [toolbarRepeatFireTimer invalidate];
+    toolbarRepeatFireTimer = nil;
+    repeatingToolbarKeyCode = 0;
+}
+
+- (void)sendTapKeyCode:(short)keyCode {
+    dispatch_async([self ensureKeyboardQueue], ^{
+        LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+        usleep(15 * 1000);
+        LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+    });
+}
+
+- (void)scheduleReleaseOneShotToolbarModifiers {
+    BOOL hasOneShot = NO;
+    for (StreamKeyboardKeyButton* modBtn in toolbarModifierButtons) {
+        if (modBtn.modifierState == 1) {
+            hasOneShot = YES;
+            break;
+        }
+    }
+    if (!hasOneShot) {
+        return;
+    }
+    __weak StreamView* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        StreamView* strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        NSMutableArray<NSNumber*>* releaseCodes = nil;
+        for (StreamKeyboardKeyButton* modBtn in strongSelf->toolbarModifierButtons) {
+            if (modBtn.modifierState == 1) {
+                short modCode = [objc_getAssociatedObject(modBtn, "keyCode") shortValue];
+                modBtn.modifierState = 0;
+                objc_setAssociatedObject(modBtn, "modifierState", @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [strongSelf->keysDown removeObject:@(modCode)];
+                if (releaseCodes == nil) {
+                    releaseCodes = [NSMutableArray array];
+                }
+                [releaseCodes addObject:@(modCode)];
+            }
+        }
+        if (releaseCodes.count > 0) {
+            dispatch_async([strongSelf ensureKeyboardQueue], ^{
+                for (NSNumber* code in releaseCodes) {
+                    LiSendKeyboardEvent(code.shortValue, KEY_ACTION_UP, 0);
+                }
+            });
+        }
+    });
 }
 #endif
 
 - (void)toolbarButtonClicked:(UIButton *)sender {
-    BOOL isToggleable = [objc_getAssociatedObject(sender, "isToggleable") boolValue];
-    BOOL isOn = [objc_getAssociatedObject(sender, "isOn") boolValue];
-    if (isToggleable){
-        isOn = !isOn;
-        // A held key is drawn filled, and VoiceOver reads it as selected
-        sender.selected = isOn;
+#if !TARGET_OS_TV
+    BOOL wasRepeating = toolbarRepeatDidFire;
+    toolbarRepeatDidFire = NO;
+    [self stopToolbarKeyRepeat];
+    if (wasRepeating) {
+        [self scheduleReleaseOneShotToolbarModifiers];
+        return;
     }
-    // Update the new on/off state of the button
-    objc_setAssociatedObject(sender, "isOn", @(isOn), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // Get the keyCode parameter and convert to short for key press event
+#endif
+    BOOL isToggleable = [objc_getAssociatedObject(sender, "isToggleable") boolValue];
     short keyCode = [objc_getAssociatedObject(sender, "keyCode") shortValue];
     // Close keyboard if done button clicked
     if (!keyCode) {
-        [keyInputField resignFirstResponder];
-        isInputingText = false;
+#if !TARGET_OS_TV
+        [self closeKeyboard];
+#else
+        if (isInputingText) {
+            [keyInputField resignFirstResponder];
+            isInputingText = false;
+        }
+        [self releaseHeldSoftwareKeys];
+#endif
+        return;
+    }
+    if (isToggleable) {
+        NSInteger nextState = ([objc_getAssociatedObject(sender, "modifierState") integerValue] + 1) % 3;
+        objc_setAssociatedObject(sender, "modifierState", @(nextState), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if !TARGET_OS_TV
+        if ([sender isKindOfClass:[StreamKeyboardKeyButton class]]) {
+            ((StreamKeyboardKeyButton*)sender).modifierState = nextState;
+        } else {
+            sender.selected = (nextState != 0);
+        }
+#else
+        sender.selected = (nextState != 0);
+#endif
+        if (nextState == 1) {
+            [keysDown addObject:@(keyCode)];
+            dispatch_async([self ensureKeyboardQueue], ^{
+                LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+            });
+        } else if (nextState == 0) {
+            [keysDown removeObject:@(keyCode)];
+            dispatch_async([self ensureKeyboardQueue], ^{
+                LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+            });
+        }
     }
     else {
-        // Send key press event using keyCode parameter, toggle if necessary
-        if (isToggleable){
-            if (isOn){
-                LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
-                [keysDown addObject:@(keyCode)];
-            } else {
-                LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
-                [keysDown removeObject:@(keyCode)];
-            }
-        }
-        else {
+#if !TARGET_OS_TV
+        [self sendTapKeyCode:keyCode];
+        [self scheduleReleaseOneShotToolbarModifiers];
+#else
+        dispatch_async([self ensureKeyboardQueue], ^{
             LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
+            usleep(15 * 1000);
             LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
-        }
+        });
+#endif
     }
 }
 
@@ -1242,14 +1584,21 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     if (!isInputingText) {
         [self toggleKeyboard];
     }
-    NSMutableArray<UIView*>* pending = [NSMutableArray arrayWithObject:keyInputField.inputAccessoryView];
+    UIView* accessory = keyInputField.inputAccessoryView;
+    if (accessory == nil) {
+        return;
+    }
+    NSMutableArray<UIView*>* pending = [NSMutableArray arrayWithObject:accessory];
     while (pending.count > 0) {
         UIView* view = pending.lastObject;
         [pending removeLastObject];
         [pending addObjectsFromArray:view.subviews];
-        if ([view isKindOfClass:[UIButton class]] && [objc_getAssociatedObject(view, "keyCode") shortValue] == keyCode) {
-            [self toolbarButtonClicked:(UIButton*)view];
-            return;
+        if ([view isKindOfClass:[UIButton class]]) {
+            NSNumber* associatedCode = objc_getAssociatedObject(view, "keyCode");
+            if (associatedCode != nil && associatedCode.shortValue == keyCode) {
+                [self toolbarButtonClicked:(UIButton*)view];
+                return;
+            }
         }
     }
 }
@@ -1371,12 +1720,17 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     BOOL handled = NO;
+#if !TARGET_OS_TV
+    BOOL swapCmdCtrl = [self effectiveSwapCmdCtrl];
+#else
+    BOOL swapCmdCtrl = NO;
+#endif
     
     if (@available(iOS 13.4, tvOS 13.4, *)) {
         for (UIPress* press in presses) {
             // For now, we'll treated it as handled if we handle at least one of the
             // UIPress events inside the set.
-            if ([KeyboardSupport sendKeyEventForPress:press down:YES]) {
+            if ([KeyboardSupport sendKeyEventForPress:press down:YES swapCmdCtrl:swapCmdCtrl]) {
                 // This will prevent the legacy UITextField from receiving the event
                 handled = YES;
             }
@@ -1390,12 +1744,17 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     BOOL handled = NO;
+#if !TARGET_OS_TV
+    BOOL swapCmdCtrl = [self effectiveSwapCmdCtrl];
+#else
+    BOOL swapCmdCtrl = NO;
+#endif
     
     if (@available(iOS 13.4, tvOS 13.4, *)) {
         for (UIPress* press in presses) {
             // For now, we'll treated it as handled if we handle at least one of the
             // UIPress events inside the set.
-            if ([KeyboardSupport sendKeyEventForPress:press down:NO]) {
+            if ([KeyboardSupport sendKeyEventForPress:press down:NO swapCmdCtrl:swapCmdCtrl]) {
                 // This will prevent the legacy UITextField from receiving the event
                 handled = YES;
             }
@@ -1404,6 +1763,27 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     
     if (!handled) {
         [super pressesEnded:presses withEvent:event];
+    }
+}
+
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    BOOL handled = NO;
+#if !TARGET_OS_TV
+    BOOL swapCmdCtrl = [self effectiveSwapCmdCtrl];
+#else
+    BOOL swapCmdCtrl = NO;
+#endif
+    
+    if (@available(iOS 13.4, tvOS 13.4, *)) {
+        for (UIPress* press in presses) {
+            if ([KeyboardSupport sendKeyEventForPress:press down:NO swapCmdCtrl:swapCmdCtrl]) {
+                handled = YES;
+            }
+        }
+    }
+    
+    if (!handled) {
+        [super pressesCancelled:presses withEvent:event];
     }
 }
 
@@ -1554,11 +1934,16 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
             return;
     }
     
+    CGSize boundsSize = self.bounds.size;
+    if (boundsSize.width <= 0 || boundsSize.height <= 0) {
+        return;
+    }
+
     CGPoint currentScrollTranslation = [gesture translationInView:self];
     const short translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
     
     {
-        short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
+        short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / boundsSize.height) * translationMultiplier;
         if (translationDeltaY != 0) {
             LiSendHighResScrollEvent(translationDeltaY);
             lastScrollTranslation = currentScrollTranslation;
@@ -1566,7 +1951,7 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     }
 
     {
-        short translationDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / self.bounds.size.width) * translationMultiplier;
+        short translationDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / boundsSize.width) * translationMultiplier;
         if (translationDeltaX != 0) {
             // Direction is reversed from vertical scrolling
             LiSendHighResHScrollEvent(-translationDeltaX);
@@ -1622,53 +2007,120 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     }
 }
 
+static void SendLowLevelKeyEventSync(struct KeyEvent event) {
+    // When we want to send a modified key (like uppercase letters) we need to send the
+    // modifier ("shift") separately from the key itself.
+    if (event.modifier != 0) {
+        static const struct {
+            u_char flag;
+            short vk;
+        } modifierMap[] = {
+            { MODIFIER_CTRL, 0x11 },
+            { MODIFIER_ALT, 0x12 },
+            { MODIFIER_META, 0x5B },
+            { MODIFIER_SHIFT, 0x10 },
+        };
+        BOOL sentAny = NO;
+        for (size_t i = 0; i < sizeof(modifierMap) / sizeof(modifierMap[0]); i++) {
+            if (event.modifier & modifierMap[i].flag) {
+                LiSendKeyboardEvent(modifierMap[i].vk, KEY_ACTION_DOWN, event.modifier);
+                sentAny = YES;
+            }
+        }
+        if (!sentAny && event.modifierKeycode != 0) {
+            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
+        }
+    }
+    // Let the host know these are not (necessarily) normalized to US English scancodes
+    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    usleep(15 * 1000);
+    LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
+    if (event.modifier != 0) {
+        static const struct {
+            u_char flag;
+            short vk;
+        } modifierMap[] = {
+            { MODIFIER_SHIFT, 0x10 },
+            { MODIFIER_META, 0x5B },
+            { MODIFIER_ALT, 0x12 },
+            { MODIFIER_CTRL, 0x11 },
+        };
+        BOOL releasedAny = NO;
+        for (size_t i = 0; i < sizeof(modifierMap) / sizeof(modifierMap[0]); i++) {
+            if (event.modifier & modifierMap[i].flag) {
+                LiSendKeyboardEvent(modifierMap[i].vk, KEY_ACTION_UP, event.modifier);
+                releasedAny = YES;
+            }
+        }
+        if (!releasedAny && event.modifierKeycode != 0) {
+            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
+        }
+    }
+}
+
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     // This method is called when the "Return" key is pressed.
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
-    usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    dispatch_async([self ensureKeyboardQueue], ^{
+        LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
+        usleep(15 * 1000);
+        LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    });
+#if !TARGET_OS_TV
+    [self scheduleReleaseOneShotToolbarModifiers];
+#endif
     return NO;
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
-    for (NSNumber* keyCode in keysDown) {
-        LiSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
-    }
-    [keysDown removeAllObjects];
+#if !TARGET_OS_TV
+    [self stopToolbarKeyRepeat];
+#endif
+    isInputingText = false;
+    [self releaseHeldSoftwareKeys];
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
     NSString* inputText = textField.text;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    dispatch_async([self ensureKeyboardQueue], ^{
         // If the text became empty, we know the user pressed the backspace key.
-        if ([inputText isEqual:@""]) {
+        if (inputText.length == 0) {
             LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
+            usleep(15 * 1000);
             LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
         } else {
-            // Character 0 will be our known sentinel value
-            
+            // Character 0 is our sentinel value ('0') when unchanged at the start
+            BOOL hasSentinel = [inputText hasPrefix:@"0"];
+            NSUInteger startIdx = hasSentinel ? 1 : 0;
+            if (startIdx >= [inputText length]) {
+                return;
+            }
+
             // Check if any characters exist which can't be represented in a basic key event
-            for (int i = 1; i < [inputText length]; i++) {
+            for (NSUInteger i = startIdx; i < [inputText length]; i++) {
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
                 if (event.keycode == 0) {
-                    // We found an unknown key, so send the entire string as UTF-8
-                    const char* utf8String = [inputText UTF8String];
-                    
-                    // Skip the first character which is our sentinel
-                    LiSendUtf8TextEvent(utf8String + 1, (int)strlen(utf8String) - 1);
+                    // We found an unknown key, so send the string as UTF-8
+                    NSString* payload = hasSentinel ? [inputText substringFromIndex:1] : inputText;
+                    const char* utf8String = [payload UTF8String];
+                    if (utf8String != NULL && utf8String[0] != '\0') {
+                        LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
+                    }
                     return;
                 }
             }
             
-            // We didn't find any unknown characters, so send them all as basic key events
-            for (int i = 1; i < [inputText length]; i++) {
+            // We didn't find any unknown characters, so send them all in order as basic key events
+            for (NSUInteger i = startIdx; i < [inputText length]; i++) {
                 struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                assert(event.keycode != 0);
-                [self sendLowLevelEvent:event];
+                if (event.keycode != 0) {
+                    SendLowLevelKeyEventSync(event);
+                }
             }
         }
     });
+#if !TARGET_OS_TV
+    [self scheduleReleaseOneShotToolbarModifiers];
+#endif
     
     // Reset text field back to known state
     textField.text = @"0";
@@ -1678,31 +2130,57 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     [textField setSelectedTextRange:textRange];
 }
 
++ (NSDictionary<NSString *, NSNumber *> *)specialCharCodes {
+    static NSDictionary<NSString *, NSNumber *> *codes;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        codes = @{
+            @"\r": @(0x0d),
+            @"\b": @(0x08),
+            UIKeyInputEscape: @(0x1b),
+            UIKeyInputDownArrow: @(0x28),
+            UIKeyInputUpArrow: @(0x26),
+            UIKeyInputLeftArrow: @(0x25),
+            UIKeyInputRightArrow: @(0x27),
+        };
+    });
+    return codes;
+}
+
 - (void)specialCharPressed:(UIKeyCommand *)cmd {
-    struct KeyEvent event = [KeyboardSupport translateKeyEvent:0x20 withModifierFlags:[cmd modifierFlags]];
-    event.keycode = [[dictCodes valueForKey:[cmd input]] intValue];
+#if !TARGET_OS_TV
+    BOOL swap = [self effectiveSwapCmdCtrl];
+#else
+    BOOL swap = NO;
+#endif
+    NSNumber *vk = [StreamView specialCharCodes][cmd.input];
+    if (vk == nil) {
+        return;
+    }
+    struct KeyEvent event = [KeyboardSupport translateKeyEvent:0x20 withModifierFlags:[cmd modifierFlags] swapCmdCtrl:swap];
+    event.keycode = vk.intValue;
     [self sendLowLevelEvent:event];
+#if !TARGET_OS_TV
+    [self scheduleReleaseOneShotToolbarModifiers];
+#endif
 }
 
 - (void)keyPressed:(UIKeyCommand *)cmd {
-    struct KeyEvent event = [KeyboardSupport translateKeyEvent:[[cmd input] characterAtIndex:0] withModifierFlags:[cmd modifierFlags]];
+#if !TARGET_OS_TV
+    BOOL swap = [self effectiveSwapCmdCtrl];
+#else
+    BOOL swap = NO;
+#endif
+    struct KeyEvent event = [KeyboardSupport translateKeyEvent:[[cmd input] characterAtIndex:0] withModifierFlags:[cmd modifierFlags] swapCmdCtrl:swap];
     [self sendLowLevelEvent:event];
+#if !TARGET_OS_TV
+    [self scheduleReleaseOneShotToolbarModifiers];
+#endif
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        // When we want to send a modified key (like uppercase letters) we need to send the
-        // modifier ("shift") seperately from the key itself.
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
-        }
-        // Let the host know these are not (necessarily) normalized to US English scancodes
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        usleep(50 * 1000);
-        LiSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-        if (event.modifier != 0) {
-            LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
-        }
+    dispatch_async([self ensureKeyboardQueue], ^{
+        SendLowLevelKeyEventSync(event);
     });
 }
 
@@ -1712,45 +2190,54 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 
 - (NSArray<UIKeyCommand *> *)keyCommands
 {
-    NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t§[]\\'\"/.,`<>-´ç+`¡'º;ñ= ";
-    
-    NSMutableArray<UIKeyCommand *> * commands = [NSMutableArray<UIKeyCommand *> array];
-    dictCodes = [[NSDictionary alloc] initWithObjectsAndKeys: [NSNumber numberWithInt: 0x0d], @"\r", [NSNumber numberWithInt: 0x08], @"\b", [NSNumber numberWithInt: 0x1b], UIKeyInputEscape, [NSNumber numberWithInt: 0x28], UIKeyInputDownArrow, [NSNumber numberWithInt: 0x26], UIKeyInputUpArrow, [NSNumber numberWithInt: 0x25], UIKeyInputLeftArrow, [NSNumber numberWithInt: 0x27], UIKeyInputRightArrow, nil];
-    
-    [charset enumerateSubstringsInRange:NSMakeRange(0, charset.length)
-                                options:NSStringEnumerationByComposedCharacterSequences
-                             usingBlock:^(NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
-                                 [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:0 action:@selector(keyPressed:)]];
-                                 [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:UIKeyModifierShift action:@selector(keyPressed:)]];
-                                 [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:UIKeyModifierControl action:@selector(keyPressed:)]];
-                                 [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:UIKeyModifierAlternate action:@selector(keyPressed:)]];
-                             }];
-    
-    for (NSString *c in [dictCodes keyEnumerator]) {
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:0
-                                                       action:@selector(specialCharPressed:)]];
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:UIKeyModifierShift
-                                                       action:@selector(specialCharPressed:)]];
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:UIKeyModifierShift | UIKeyModifierAlternate
-                                                       action:@selector(specialCharPressed:)]];
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:UIKeyModifierShift | UIKeyModifierControl
-                                                       action:@selector(specialCharPressed:)]];
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:UIKeyModifierControl
-                                                       action:@selector(specialCharPressed:)]];
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:UIKeyModifierControl | UIKeyModifierAlternate
-                                                       action:@selector(specialCharPressed:)]];
-        [commands addObject:[UIKeyCommand keyCommandWithInput:c
-                                                modifierFlags:UIKeyModifierAlternate
-                                                       action:@selector(specialCharPressed:)]];
-    }
-    
-    return commands;
+    static NSArray<UIKeyCommand *> *cachedCommands;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t§[]\\'\"/.,`<>-´ç+¡º;ñ= ";
+        NSDictionary<NSString *, NSNumber *> *specialCodes = [StreamView specialCharCodes];
+        NSMutableArray<UIKeyCommand *> *commands = [NSMutableArray arrayWithCapacity:charset.length * 4 + specialCodes.count * 7];
+        NSMutableSet<NSString *> *seenChars = [NSMutableSet setWithCapacity:charset.length];
+
+        [charset enumerateSubstringsInRange:NSMakeRange(0, charset.length)
+                                    options:NSStringEnumerationByComposedCharacterSequences
+                                 usingBlock:^(NSString *substring, NSRange substringRange, NSRange enclosingRange, BOOL *stop) {
+                                     if ([seenChars containsObject:substring]) {
+                                         return;
+                                     }
+                                     [seenChars addObject:substring];
+                                     [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:0 action:@selector(keyPressed:)]];
+                                     [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:UIKeyModifierShift action:@selector(keyPressed:)]];
+                                     [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:UIKeyModifierControl action:@selector(keyPressed:)]];
+                                     [commands addObject:[UIKeyCommand keyCommandWithInput:substring modifierFlags:UIKeyModifierAlternate action:@selector(keyPressed:)]];
+                                 }];
+
+        for (NSString *c in specialCodes) {
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:0
+                                                           action:@selector(specialCharPressed:)]];
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:UIKeyModifierShift
+                                                           action:@selector(specialCharPressed:)]];
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:UIKeyModifierShift | UIKeyModifierAlternate
+                                                           action:@selector(specialCharPressed:)]];
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:UIKeyModifierShift | UIKeyModifierControl
+                                                           action:@selector(specialCharPressed:)]];
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:UIKeyModifierControl
+                                                           action:@selector(specialCharPressed:)]];
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:UIKeyModifierControl | UIKeyModifierAlternate
+                                                           action:@selector(specialCharPressed:)]];
+            [commands addObject:[UIKeyCommand keyCommandWithInput:c
+                                                    modifierFlags:UIKeyModifierAlternate
+                                                           action:@selector(specialCharPressed:)]];
+        }
+
+        cachedCommands = [commands copy];
+    });
+    return cachedCommands;
 }
 
 - (void)connectedStateDidChangeWithIdentifier:(NSUUID * _Nonnull)identifier isConnected:(BOOL)isConnected {

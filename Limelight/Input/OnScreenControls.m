@@ -54,6 +54,10 @@ static const CGFloat kDPadHitSlop = 8.0;
 @property (nonatomic, strong) CAShapeLayer *iconLayer;
 @property (nonatomic, strong) UIColor *accentColor;
 @property (nonatomic, assign) BOOL isCircle;
+@property (nonatomic, assign) CGSize lastLayoutSize;
+@property (nonatomic, assign) CGFloat lastDisplayScale;
+@property (nonatomic, assign) CGFloat lastFontSize;
+@property (nonatomic, assign) CGFloat lastFontLineHeight;
 @end
 
 @implementation OSCButtonLayer
@@ -182,6 +186,20 @@ static const CGFloat kDPadHitSlop = 8.0;
     BOOL _groupVisible[OSCGroupCount];
     CGPoint _groupOffsets[OSCGroupCount]; // Normalized to _safeAreaRect size
 
+    // Layout cache to avoid redundant path/font rebuilds on repeated layout passes
+    BOOL _layoutDirty;
+    CGRect _lastLayoutBounds;
+    UIEdgeInsets _lastLayoutSafeInsets;
+    CGRect _lastLayoutCustomBounds;
+    float _lastLayoutUserScale;
+    CGFloat _lastLayoutDisplayScale;
+    OnScreenControlsLevel _lastLayoutLevel;
+    CGSize _lastCenterBarIconSize;
+    CGFloat _lastCenterBarIconScale;
+    CGFloat _lastDPadRadius;
+    CGFloat _lastDPadScale;
+    CGFloat _lastMenuButtonScale;
+
     // Persisted user customization
     float _userOpacity;
     float _userScale;
@@ -233,6 +251,7 @@ static const CGFloat kDPadHitSlop = 8.0;
         _containerLayer.opacity = _userOpacity;
         _customControlBounds = CGRectZero;
         _clampedArea = CGRectZero;
+        _layoutDirty = YES;
 
         [self createControlLayers];
 
@@ -767,6 +786,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _containerLayer.opacity = _userOpacity;
     [CATransaction commit];
 
+    _layoutDirty = YES;
     [self updateLayout];
     [self updateMenuButtonVisibility];
 }
@@ -778,34 +798,57 @@ static const CGFloat kDPadHitSlop = 8.0;
                      size:(CGSize)size
                  fontSize:(CGFloat)fontSize {
     CGFloat scale = [self displayScale];
-    button.contentsScale = scale;
-    button.transform = CATransform3DIdentity;
+    BOOL scaleChanged = (button.lastDisplayScale != scale);
+    BOOL sizeChanged = !CGSizeEqualToSize(button.lastLayoutSize, size);
+
+    if (scaleChanged) {
+        button.contentsScale = scale;
+        button.lastDisplayScale = scale;
+    }
+    if (!CATransform3DIsIdentity(button.transform)) {
+        button.transform = CATransform3DIdentity;
+    }
     button.frame = CGRectMake(center.x - size.width * 0.5,
                               center.y - size.height * 0.5,
                               size.width,
                               size.height);
 
     CGRect bounds = button.bounds;
-    if (button.isCircle) {
-        button.path = [UIBezierPath bezierPathWithOvalInRect:bounds].CGPath;
-    } else {
-        CGFloat radius = MIN(bounds.size.width, bounds.size.height) * 0.42;
-        button.path = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+    if (sizeChanged || button.path == NULL) {
+        button.lastLayoutSize = size;
+        if (button.isCircle) {
+            button.path = [UIBezierPath bezierPathWithOvalInRect:bounds].CGPath;
+        } else {
+            CGFloat radius = MIN(bounds.size.width, bounds.size.height) * 0.42;
+            button.path = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+        }
     }
 
     if (button.labelLayer != nil) {
-        UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
-        button.labelLayer.font = (__bridge CFTypeRef)font;
-        button.labelLayer.fontSize = fontSize;
-        button.labelLayer.contentsScale = scale;
-        CGSize textSize = [@"W" sizeWithAttributes:@{NSFontAttributeName: font}];
-        button.labelLayer.bounds = CGRectMake(0, 0, bounds.size.width, ceil(textSize.height));
+        if (button.lastFontSize != fontSize || button.lastFontLineHeight <= 0.0) {
+            UIFont *font = [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
+            CGSize textSize = [@"W" sizeWithAttributes:@{NSFontAttributeName: font}];
+            button.labelLayer.font = (__bridge CFTypeRef)font;
+            button.labelLayer.fontSize = fontSize;
+            button.lastFontSize = fontSize;
+            button.lastFontLineHeight = ceil(textSize.height);
+        }
+        if (scaleChanged) {
+            button.labelLayer.contentsScale = scale;
+        }
+        button.labelLayer.bounds = CGRectMake(0, 0, bounds.size.width, button.lastFontLineHeight);
         button.labelLayer.position = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
     }
 }
 
 - (void)layoutCenterBarIcons:(CGSize)pillSize {
     CGFloat scale = [self displayScale];
+    if (CGSizeEqualToSize(_lastCenterBarIconSize, pillSize) && _lastCenterBarIconScale == scale &&
+        _selectButton.iconLayer.path != NULL && _homeButton.iconLayer.path != NULL && _startButton.iconLayer.path != NULL) {
+        return;
+    }
+    _lastCenterBarIconSize = pillSize;
+    _lastCenterBarIconScale = scale;
     CGFloat cx = pillSize.width * 0.5;
     CGFloat cy = pillSize.height * 0.5;
 
@@ -867,39 +910,43 @@ static const CGFloat kDPadHitSlop = 8.0;
 
 - (void)layoutDPadAtCenter:(CGPoint)center radius:(CGFloat)radius {
     CGFloat scale = [self displayScale];
+    BOOL geometryChanged = (_lastDPadRadius != radius || _lastDPadScale != scale || _dpadDishLayer.path == NULL);
+    _lastDPadRadius = radius;
+    _lastDPadScale = scale;
+
     CGRect dishFrame = CGRectMake(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0);
-    _dpadDishLayer.contentsScale = scale;
     _dpadDishLayer.frame = dishFrame;
-    _dpadDishLayer.path = [UIBezierPath bezierPathWithOvalInRect:_dpadDishLayer.bounds].CGPath;
 
     CGFloat armW = radius * 0.56;
     CGFloat armH = radius * 0.62;
     CGFloat innerGap = radius * 0.28;
     CGFloat corner = armW * 0.24;
 
-    // Up
     _upButton.frame = CGRectMake(center.x - armW * 0.5, center.y - innerGap - armH, armW, armH);
-    _upButton.path = [UIBezierPath bezierPathWithRoundedRect:_upButton.bounds cornerRadius:corner].CGPath;
-    _upButton.contentsScale = scale;
-    [self updateChevron:_upChevron inBounds:_upButton.bounds direction:0];
-
-    // Down
     _downButton.frame = CGRectMake(center.x - armW * 0.5, center.y + innerGap, armW, armH);
-    _downButton.path = [UIBezierPath bezierPathWithRoundedRect:_downButton.bounds cornerRadius:corner].CGPath;
-    _downButton.contentsScale = scale;
-    [self updateChevron:_downChevron inBounds:_downButton.bounds direction:1];
-
-    // Left
     _leftButton.frame = CGRectMake(center.x - innerGap - armH, center.y - armW * 0.5, armH, armW);
-    _leftButton.path = [UIBezierPath bezierPathWithRoundedRect:_leftButton.bounds cornerRadius:corner].CGPath;
-    _leftButton.contentsScale = scale;
-    [self updateChevron:_leftChevron inBounds:_leftButton.bounds direction:2];
-
-    // Right
     _rightButton.frame = CGRectMake(center.x + innerGap, center.y - armW * 0.5, armH, armW);
-    _rightButton.path = [UIBezierPath bezierPathWithRoundedRect:_rightButton.bounds cornerRadius:corner].CGPath;
-    _rightButton.contentsScale = scale;
-    [self updateChevron:_rightChevron inBounds:_rightButton.bounds direction:3];
+
+    if (geometryChanged) {
+        _dpadDishLayer.contentsScale = scale;
+        _dpadDishLayer.path = [UIBezierPath bezierPathWithOvalInRect:_dpadDishLayer.bounds].CGPath;
+
+        _upButton.path = [UIBezierPath bezierPathWithRoundedRect:_upButton.bounds cornerRadius:corner].CGPath;
+        _upButton.contentsScale = scale;
+        [self updateChevron:_upChevron inBounds:_upButton.bounds direction:0];
+
+        _downButton.path = [UIBezierPath bezierPathWithRoundedRect:_downButton.bounds cornerRadius:corner].CGPath;
+        _downButton.contentsScale = scale;
+        [self updateChevron:_downChevron inBounds:_downButton.bounds direction:1];
+
+        _leftButton.path = [UIBezierPath bezierPathWithRoundedRect:_leftButton.bounds cornerRadius:corner].CGPath;
+        _leftButton.contentsScale = scale;
+        [self updateChevron:_leftChevron inBounds:_leftButton.bounds direction:2];
+
+        _rightButton.path = [UIBezierPath bezierPathWithRoundedRect:_rightButton.bounds cornerRadius:corner].CGPath;
+        _rightButton.contentsScale = scale;
+        [self updateChevron:_rightChevron inBounds:_rightButton.bounds direction:3];
+    }
 }
 
 - (void)updateChevron:(CAShapeLayer *)chevron inBounds:(CGRect)bounds direction:(int)dir {
@@ -942,31 +989,37 @@ static const CGFloat kDPadHitSlop = 8.0;
                 outerDiameter:(CGFloat)outerD
                 innerDiameter:(CGFloat)innerD {
     CGFloat scale = [self displayScale];
-    bg.contentsScale = scale;
+    BOOL bgChanged = (!CGSizeEqualToSize(bg.bounds.size, CGSizeMake(outerD, outerD)) || bg.contentsScale != scale || bg.path == NULL);
+    BOOL knobChanged = (!CGSizeEqualToSize(knob.bounds.size, CGSizeMake(innerD, innerD)) || knob.contentsScale != scale || knob.path == NULL);
+
     bg.frame = CGRectMake(center.x - outerD * 0.5, center.y - outerD * 0.5, outerD, outerD);
+    if (bgChanged) {
+        bg.contentsScale = scale;
+        UIBezierPath *bgPath = [UIBezierPath bezierPathWithOvalInRect:bg.bounds];
+        CGFloat r = outerD * 0.5;
+        CGFloat tick = 5.0;
+        // Subtle cardinal ticks inside outer track
+        [bgPath moveToPoint:CGPointMake(r, 2.0)];
+        [bgPath addLineToPoint:CGPointMake(r, 2.0 + tick)];
+        [bgPath moveToPoint:CGPointMake(r, outerD - 2.0)];
+        [bgPath addLineToPoint:CGPointMake(r, outerD - 2.0 - tick)];
+        [bgPath moveToPoint:CGPointMake(2.0, r)];
+        [bgPath addLineToPoint:CGPointMake(2.0 + tick, r)];
+        [bgPath moveToPoint:CGPointMake(outerD - 2.0, r)];
+        [bgPath addLineToPoint:CGPointMake(outerD - 2.0 - tick, r)];
+        bg.path = bgPath.CGPath;
+    }
 
-    UIBezierPath *bgPath = [UIBezierPath bezierPathWithOvalInRect:bg.bounds];
-    CGFloat r = outerD * 0.5;
-    CGFloat tick = 5.0;
-    // Subtle cardinal ticks inside outer track
-    [bgPath moveToPoint:CGPointMake(r, 2.0)];
-    [bgPath addLineToPoint:CGPointMake(r, 2.0 + tick)];
-    [bgPath moveToPoint:CGPointMake(r, outerD - 2.0)];
-    [bgPath addLineToPoint:CGPointMake(r, outerD - 2.0 - tick)];
-    [bgPath moveToPoint:CGPointMake(2.0, r)];
-    [bgPath addLineToPoint:CGPointMake(2.0 + tick, r)];
-    [bgPath moveToPoint:CGPointMake(outerD - 2.0, r)];
-    [bgPath addLineToPoint:CGPointMake(outerD - 2.0 - tick, r)];
-    bg.path = bgPath.CGPath;
-
-    knob.contentsScale = scale;
     knob.frame = CGRectMake(center.x - innerD * 0.5, center.y - innerD * 0.5, innerD, innerD);
-    knob.path = [UIBezierPath bezierPathWithOvalInRect:knob.bounds].CGPath;
+    if (knobChanged) {
+        knob.contentsScale = scale;
+        knob.path = [UIBezierPath bezierPathWithOvalInRect:knob.bounds].CGPath;
 
-    rim.contentsScale = scale;
-    rim.frame = knob.bounds;
-    CGRect rimRect = CGRectInset(knob.bounds, innerD * 0.18, innerD * 0.18);
-    rim.path = [UIBezierPath bezierPathWithOvalInRect:rimRect].CGPath;
+        rim.contentsScale = scale;
+        rim.frame = knob.bounds;
+        CGRect rimRect = CGRectInset(knob.bounds, innerD * 0.18, innerD * 0.18);
+        rim.path = [UIBezierPath bezierPathWithOvalInRect:rimRect].CGPath;
+    }
 }
 
 - (CGPoint)resolvedCenterForGroup:(OSCGroupID)group
@@ -999,6 +1052,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 - (void)setControlBounds:(CGRect)controlBounds {
     if (!CGRectEqualToRect(_customControlBounds, controlBounds)) {
         _customControlBounds = controlBounds;
+        _layoutDirty = YES;
         [self updateLayout];
     }
 }
@@ -1009,14 +1063,40 @@ static const CGFloat kDPadHitSlop = 8.0;
         return;
     }
 
+    if (!_visible || _level == OnScreenControlsLevelOff) {
+#if !TARGET_OS_TV
+        [self layoutMenuButton];
+#endif
+        return;
+    }
+
     CGRect bounds = view.bounds;
     if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
         return;
     }
 
+    UIEdgeInsets safeInsets = view.safeAreaInsets;
+    CGFloat displayScale = [self displayScale];
+    if (!_layoutDirty &&
+        CGRectEqualToRect(_lastLayoutBounds, bounds) &&
+        UIEdgeInsetsEqualToEdgeInsets(_lastLayoutSafeInsets, safeInsets) &&
+        CGRectEqualToRect(_lastLayoutCustomBounds, _customControlBounds) &&
+        _lastLayoutUserScale == _userScale &&
+        _lastLayoutDisplayScale == displayScale &&
+        _lastLayoutLevel == _level) {
+        return;
+    }
+    _layoutDirty = NO;
+    _lastLayoutBounds = bounds;
+    _lastLayoutSafeInsets = safeInsets;
+    _lastLayoutCustomBounds = _customControlBounds;
+    _lastLayoutUserScale = _userScale;
+    _lastLayoutDisplayScale = displayScale;
+    _lastLayoutLevel = _level;
+
     CGRect baseArea = !CGRectIsEmpty(_customControlBounds)
         ? CGRectIntersection(_customControlBounds, bounds)
-        : UIEdgeInsetsInsetRect(bounds, view.safeAreaInsets);
+        : UIEdgeInsetsInsetRect(bounds, safeInsets);
     if (CGRectIsNull(baseArea) || baseArea.size.width < 100.0 || baseArea.size.height < 100.0) {
         baseArea = bounds;
     }
@@ -1144,65 +1224,83 @@ static const CGFloat kDPadHitSlop = 8.0;
     _containerLayer.frame = bounds;
 
     // Face buttons
-    CGSize faceSize = CGSizeMake(_btnDiameter, _btnDiameter);
-    CGFloat faceFont = 19.0 * scale;
-    CGPoint aPos = CGPointMake(abxyCenter.x, abxyCenter.y + abxyRadius);
-    CGPoint bPos = CGPointMake(abxyCenter.x + abxyRadius, abxyCenter.y);
-    CGPoint xPos = CGPointMake(abxyCenter.x - abxyRadius, abxyCenter.y);
-    CGPoint yPos = CGPointMake(abxyCenter.x, abxyCenter.y - abxyRadius);
+    if (_groupVisible[OSCGroupABXY]) {
+        CGSize faceSize = CGSizeMake(_btnDiameter, _btnDiameter);
+        CGFloat faceFont = 19.0 * scale;
+        CGPoint aPos = CGPointMake(abxyCenter.x, abxyCenter.y + abxyRadius);
+        CGPoint bPos = CGPointMake(abxyCenter.x + abxyRadius, abxyCenter.y);
+        CGPoint xPos = CGPointMake(abxyCenter.x - abxyRadius, abxyCenter.y);
+        CGPoint yPos = CGPointMake(abxyCenter.x, abxyCenter.y - abxyRadius);
 
-    [self layoutButtonLayer:_aButton center:(_swapABXY ? bPos : aPos) size:faceSize fontSize:faceFont];
-    [self layoutButtonLayer:_bButton center:(_swapABXY ? aPos : bPos) size:faceSize fontSize:faceFont];
-    [self layoutButtonLayer:_xButton center:(_swapABXY ? yPos : xPos) size:faceSize fontSize:faceFont];
-    [self layoutButtonLayer:_yButton center:(_swapABXY ? xPos : yPos) size:faceSize fontSize:faceFont];
+        [self layoutButtonLayer:_aButton center:(_swapABXY ? bPos : aPos) size:faceSize fontSize:faceFont];
+        [self layoutButtonLayer:_bButton center:(_swapABXY ? aPos : bPos) size:faceSize fontSize:faceFont];
+        [self layoutButtonLayer:_xButton center:(_swapABXY ? yPos : xPos) size:faceSize fontSize:faceFont];
+        [self layoutButtonLayer:_yButton center:(_swapABXY ? xPos : yPos) size:faceSize fontSize:faceFont];
+    }
 
     // D-Pad
-    [self layoutDPadAtCenter:_dpadCenter radius:_dpadRadius];
+    if (_groupVisible[OSCGroupDPad]) {
+        [self layoutDPadAtCenter:_dpadCenter radius:_dpadRadius];
+    }
 
     // Bumpers & Triggers
     CGFloat shoulderFont = 14.0 * scale;
-    [self layoutButtonLayer:_l2Button center:l2Center size:triggerSize fontSize:shoulderFont];
-    [self layoutButtonLayer:_r2Button center:r2Center size:triggerSize fontSize:shoulderFont];
-    [self layoutButtonLayer:_l1Button center:l1Center size:shoulderSize fontSize:shoulderFont];
-    [self layoutButtonLayer:_r1Button center:r1Center size:shoulderSize fontSize:shoulderFont];
+    if (_groupVisible[OSCGroupL2]) {
+        [self layoutButtonLayer:_l2Button center:l2Center size:triggerSize fontSize:shoulderFont];
+    }
+    if (_groupVisible[OSCGroupR2]) {
+        [self layoutButtonLayer:_r2Button center:r2Center size:triggerSize fontSize:shoulderFont];
+    }
+    if (_groupVisible[OSCGroupL1]) {
+        [self layoutButtonLayer:_l1Button center:l1Center size:shoulderSize fontSize:shoulderFont];
+    }
+    if (_groupVisible[OSCGroupR1]) {
+        [self layoutButtonLayer:_r1Button center:r1Center size:shoulderSize fontSize:shoulderFont];
+    }
 
     // L3 / R3
     CGFloat l3r3Font = 13.0 * scale;
-    [self layoutButtonLayer:_l3Button center:l3Center size:CGSizeMake(l3r3Diameter, l3r3Diameter) fontSize:l3r3Font];
-    [self layoutButtonLayer:_r3Button center:r3Center size:CGSizeMake(l3r3Diameter, l3r3Diameter) fontSize:l3r3Font];
+    if (_groupVisible[OSCGroupL3]) {
+        [self layoutButtonLayer:_l3Button center:l3Center size:CGSizeMake(l3r3Diameter, l3r3Diameter) fontSize:l3r3Font];
+        [self applyButtonStyle:_l3Button pressed:(_l3Touch != nil) active:[self isL3ActiveStyle]];
+    }
+    if (_groupVisible[OSCGroupR3]) {
+        [self layoutButtonLayer:_r3Button center:r3Center size:CGSizeMake(l3r3Diameter, l3r3Diameter) fontSize:l3r3Font];
+        [self applyButtonStyle:_r3Button pressed:(_r3Touch != nil) active:[self isR3ActiveStyle]];
+    }
 
     // Center Bar
-    CGFloat step = centerPillSize.width + centerSpacing;
-    [self layoutButtonLayer:_selectButton center:CGPointMake(centerBarCenter.x - step, centerBarCenter.y) size:centerPillSize fontSize:12.0];
-    [self layoutButtonLayer:_homeButton center:centerBarCenter size:centerPillSize fontSize:12.0];
-    [self layoutButtonLayer:_startButton center:CGPointMake(centerBarCenter.x + step, centerBarCenter.y) size:centerPillSize fontSize:12.0];
-    [self layoutCenterBarIcons:centerPillSize];
+    if (_groupVisible[OSCGroupCenterBar]) {
+        CGFloat step = centerPillSize.width + centerSpacing;
+        [self layoutButtonLayer:_selectButton center:CGPointMake(centerBarCenter.x - step, centerBarCenter.y) size:centerPillSize fontSize:12.0];
+        [self layoutButtonLayer:_homeButton center:centerBarCenter size:centerPillSize fontSize:12.0];
+        [self layoutButtonLayer:_startButton center:CGPointMake(centerBarCenter.x + step, centerBarCenter.y) size:centerPillSize fontSize:12.0];
+        [self layoutCenterBarIcons:centerPillSize];
+    }
 
     // Sticks
-    [self layoutStickBackground:_leftStickBackground
-                           knob:_leftStick
-                       innerRim:_leftStickInnerRim
-                         center:_lsCenter
-                  outerDiameter:_stickOuterDiameter
-                  innerDiameter:_stickInnerDiameter];
-    [self layoutStickBackground:_rightStickBackground
-                           knob:_rightStick
-                       innerRim:_rightStickInnerRim
-                         center:_rsCenter
-                  outerDiameter:_stickOuterDiameter
-                  innerDiameter:_stickInnerDiameter];
-
-    // Preserve active stick deflection if finger is held during layout update
-    if (_lsTouch != nil) {
-        [self updateStickVisual:_leftStick center:_lsCenter touchLocation:[_lsTouch locationInView:view]];
+    if (_groupVisible[OSCGroupLeftStick]) {
+        [self layoutStickBackground:_leftStickBackground
+                               knob:_leftStick
+                           innerRim:_leftStickInnerRim
+                             center:_lsCenter
+                      outerDiameter:_stickOuterDiameter
+                      innerDiameter:_stickInnerDiameter];
+        if (_lsTouch != nil) {
+            [self updateStickVisual:_leftStick center:_lsCenter touchLocation:[_lsTouch locationInView:view]];
+        }
     }
-    if (_rsTouch != nil) {
-        [self updateStickVisual:_rightStick center:_rsCenter touchLocation:[_rsTouch locationInView:view]];
+    if (_groupVisible[OSCGroupRightStick]) {
+        [self layoutStickBackground:_rightStickBackground
+                               knob:_rightStick
+                           innerRim:_rightStickInnerRim
+                             center:_rsCenter
+                      outerDiameter:_stickOuterDiameter
+                      innerDiameter:_stickInnerDiameter];
+        if (_rsTouch != nil) {
+            [self updateStickVisual:_rightStick center:_rsCenter touchLocation:[_rsTouch locationInView:view]];
+        }
     }
-
-    // Reapply L3/R3 active state visual if toggled on
-    [self applyButtonStyle:_l3Button pressed:(_l3Touch != nil) active:[self isL3ActiveStyle]];
-    [self applyButtonStyle:_r3Button pressed:(_r3Touch != nil) active:[self isR3ActiveStyle]];
 
     [CATransaction commit];
 
@@ -1260,9 +1358,10 @@ static const CGFloat kDPadHitSlop = 8.0;
         return NO;
     }
     CGRect frame = layer.frame;
-    CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    CGFloat dx = point.x - CGRectGetMidX(frame);
+    CGFloat dy = point.y - CGRectGetMidY(frame);
     CGFloat radius = MAX(frame.size.width, frame.size.height) * 0.5 + slop;
-    return hypot(point.x - center.x, point.y - center.y) <= radius;
+    return (dx * dx + dy * dy) <= (radius * radius);
 }
 
 - (BOOL)isPoint:(CGPoint)point insidePillLayer:(CALayer *)layer slop:(CGFloat)slop {
@@ -1417,7 +1516,8 @@ static const CGFloat kDPadHitSlop = 8.0;
             updated = YES;
             claimed = YES;
         } else if (_dpadTouch == nil && _dpadDishLayer.superlayer != nil &&
-                   hypot(loc.x - _dpadCenter.x, loc.y - _dpadCenter.y) <= (_dpadRadius + kDPadHitSlop)) {
+                   ((loc.x - _dpadCenter.x) * (loc.x - _dpadCenter.x) +
+                    (loc.y - _dpadCenter.y) * (loc.y - _dpadCenter.y)) <= (_dpadRadius + kDPadHitSlop) * (_dpadRadius + kDPadHitSlop)) {
             int flags = [self dpadFlagsForLocation:loc];
             _currentDpadFlags = flags;
             if (flags != 0) {
@@ -1512,7 +1612,8 @@ static const CGFloat kDPadHitSlop = 8.0;
             updated = YES;
             claimed = YES;
         } else if (_lsTouch == nil && _leftStickBackground.superlayer != nil &&
-                   hypot(loc.x - _lsCenter.x, loc.y - _lsCenter.y) <= (_stickOuterDiameter * 0.5 + kStickHitSlop)) {
+                   ((loc.x - _lsCenter.x) * (loc.x - _lsCenter.x) +
+                    (loc.y - _lsCenter.y) * (loc.y - _lsCenter.y)) <= (_stickOuterDiameter * 0.5 + kStickHitSlop) * (_stickOuterDiameter * 0.5 + kStickHitSlop)) {
             if (_l3TouchStart != nil) {
                 double elapsedMs = [_l3TouchStart timeIntervalSinceNow] * -1000.0;
                 if (elapsedMs < kStickClickRateMs) {
@@ -1526,7 +1627,8 @@ static const CGFloat kDPadHitSlop = 8.0;
             updated = YES;
             claimed = YES;
         } else if (_rsTouch == nil && _rightStickBackground.superlayer != nil &&
-                   hypot(loc.x - _rsCenter.x, loc.y - _rsCenter.y) <= (_stickOuterDiameter * 0.5 + kStickHitSlop)) {
+                   ((loc.x - _rsCenter.x) * (loc.x - _rsCenter.x) +
+                    (loc.y - _rsCenter.y) * (loc.y - _rsCenter.y)) <= (_stickOuterDiameter * 0.5 + kStickHitSlop) * (_stickOuterDiameter * 0.5 + kStickHitSlop)) {
             if (_r3TouchStart != nil) {
                 double elapsedMs = [_r3TouchStart timeIntervalSinceNow] * -1000.0;
                 if (elapsedMs < kStickClickRateMs) {
@@ -1849,10 +1951,13 @@ static const CGFloat kDPadHitSlop = 8.0;
 #pragma mark - In-Stream Quick Controls & Layout Editor (iOS)
 
 - (void)tearDown {
+    [_controllerSupport disableAutoOnScreenControlMode];
     [self resetAllInputs];
     [self teardownOverlays];
     [_containerLayer removeFromSuperlayer];
     _visible = NO;
+    _controllerSupport = nil;
+    _controller = nil;
 }
 
 - (void)teardownOverlays {
@@ -1974,11 +2079,14 @@ static const CGFloat kDPadHitSlop = 8.0;
     if (minX <= maxX) pos.x = fmin(fmax(pos.x, minX), maxX);
     if (minY <= maxY) pos.y = fmin(fmax(pos.y, minY), maxY);
 
-    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:MAX(11.0, 13.0 * scale)
-                                                                                         weight:UIImageSymbolWeightMedium];
-    UIImage *gear = [[UIImage systemImageNamed:@"gearshape" withConfiguration:symCfg]
-                     imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    [_menuButton setImage:gear forState:UIControlStateNormal];
+    if (_lastMenuButtonScale != scale) {
+        _lastMenuButtonScale = scale;
+        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:MAX(11.0, 13.0 * scale)
+                                                                                             weight:UIImageSymbolWeightMedium];
+        UIImage *gear = [[UIImage systemImageNamed:@"gearshape" withConfiguration:symCfg]
+                         imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        [_menuButton setImage:gear forState:UIControlStateNormal];
+    }
 
     _menuButton.layer.cornerRadius = pillSize.height * 0.42;
     _menuButton.transform = CGAffineTransformIdentity;
@@ -2344,6 +2452,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     int percent = (int)lroundf(_userScale * 100.0f);
     _scaleValueLabel.text = [NSString stringWithFormat:@"%d%%", percent];
     _scaleSlider.accessibilityValue = [NSString stringWithFormat:@"%d percent", percent];
+    _layoutDirty = YES;
     [self updateLayout];
     [self savePreferences];
 }
@@ -2379,6 +2488,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _containerLayer.opacity = _userOpacity;
     [CATransaction commit];
     _menuButton.alpha = _userOpacity;
+    _layoutDirty = YES;
     [self updateLayout];
 }
 
@@ -2469,10 +2579,7 @@ static const CGFloat kDPadHitSlop = 8.0;
         return;
     }
 
-    for (CAShapeLayer *layer in _editOutlineLayers) {
-        [layer removeFromSuperlayer];
-    }
-    [_editOutlineLayers removeAllObjects];
+    NSUInteger layerIndex = 0;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -2481,17 +2588,33 @@ static const CGFloat kDPadHitSlop = 8.0;
             continue;
         }
         CGRect rect = CGRectInset(_groupFrames[i], -6.0, -6.0);
-        CAShapeLayer *outline = [CAShapeLayer layer];
+        CAShapeLayer *outline;
+        if (layerIndex < _editOutlineLayers.count) {
+            outline = _editOutlineLayers[layerIndex];
+        } else {
+            outline = [CAShapeLayer layer];
+            outline.fillColor = [UIColor clearColor].CGColor;
+            outline.lineDashPattern = @[@5, @4];
+            [_editOverlayView.layer addSublayer:outline];
+            [_editOutlineLayers addObject:outline];
+        }
+        layerIndex++;
+
+        BOOL sizeChanged = !CGSizeEqualToSize(outline.bounds.size, rect.size);
         outline.frame = rect;
-        outline.path = [UIBezierPath bezierPathWithRoundedRect:outline.bounds cornerRadius:12.0].CGPath;
-        outline.fillColor = [UIColor clearColor].CGColor;
+        if (sizeChanged || outline.path == NULL) {
+            outline.path = [UIBezierPath bezierPathWithRoundedRect:outline.bounds cornerRadius:12.0].CGPath;
+        }
         outline.strokeColor = (i == _draggingGroup)
             ? [UIColor systemYellowColor].CGColor
             : [UIColor.labelColor colorWithAlphaComponent:0.65].CGColor;
         outline.lineWidth = (i == _draggingGroup) ? 2.0 : 1.25;
-        outline.lineDashPattern = @[@5, @4];
-        [_editOverlayView.layer addSublayer:outline];
-        [_editOutlineLayers addObject:outline];
+    }
+
+    while (_editOutlineLayers.count > layerIndex) {
+        CAShapeLayer *extra = _editOutlineLayers.lastObject;
+        [extra removeFromSuperlayer];
+        [_editOutlineLayers removeLastObject];
     }
     [CATransaction commit];
 }
@@ -2528,6 +2651,7 @@ static const CGFloat kDPadHitSlop = 8.0;
 
                 _groupOffsets[_draggingGroup].x += dx / _safeAreaRect.size.width;
                 _groupOffsets[_draggingGroup].y += dy / _safeAreaRect.size.height;
+                _layoutDirty = YES;
                 [self updateLayout];
             }
             break;
@@ -2558,6 +2682,7 @@ static const CGFloat kDPadHitSlop = 8.0;
     _containerLayer.opacity = _userOpacity;
     [CATransaction commit];
     _menuButton.alpha = _userOpacity;
+    _layoutDirty = YES;
     [self updateLayout];
 }
 

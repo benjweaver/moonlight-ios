@@ -52,5 +52,7 @@ extern NSString* const ConnectionDidStopNotification;
 // Changes just before each connection is handed to moonlight-common-c, so what is sent to a host
 // once per session can be tagged with the session it went to
 +(uint32_t) sessionGeneration;
++(BOOL) isAudioMuted;
++(void) setAudioMuted:(BOOL)muted;
 
 @end

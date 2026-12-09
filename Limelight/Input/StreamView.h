@@ -22,6 +22,7 @@
 - (void) onScreenControlsDidChange:(OnScreenControlsLevel)configuredLevel
                     effectiveLevel:(OnScreenControlsLevel)effectiveLevel;
 - (void) onScreenControlsOverlayPresented:(BOOL)presented;
+- (void) streamViewDidAttemptClipboardPaste:(BOOL)hadText;
 
 @end
 
@@ -72,6 +73,14 @@
 - (void) removeRetiredVideoLayers;
 // Reads the stream's width and height again after they change
 - (void) updateStreamAspectRatio;
+// Pastes plain text from the iOS/iPadOS clipboard to the host via UTF-8 text events
+- (BOOL) pasteFromDeviceClipboard;
+// Coordinates of the most recent direct non-OSC touch in StreamView's coordinate space
+- (BOOL) hasLastDirectTouchPoint;
+- (CGPoint) lastDirectTouchPoint;
+// Live updates from stream/settings UI
+- (void) setTouchpadSensitivity:(CGFloat)sensitivity;
+- (void) setSwapCmdCtrlOnWindows:(BOOL)swap;
 #endif
 
 #if DEBUG && !TARGET_OS_TV
