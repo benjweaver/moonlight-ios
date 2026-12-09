@@ -25,12 +25,27 @@ final class StreamKeyboardKeyButton: UIButton {
             setNeedsUpdateConfiguration()
         }
     }
+
+    @objc var displayTitle: String? {
+        didSet {
+            guard displayTitle != oldValue else { return }
+            setNeedsUpdateConfiguration()
+        }
+    }
+
+    @objc var isChromeControl: Bool = false {
+        didSet {
+            guard isChromeControl != oldValue else { return }
+            setNeedsUpdateConfiguration()
+        }
+    }
 }
 
 @objc(StreamKeyboardBar)
 final class StreamKeyboardBar: NSObject {
-    /// Every key is at least this wide and tall to touch, though drawn a little smaller.
-    private static let keySize = Theme.minimumTarget
+    /// Every key is at least 44pt tall to touch, drawn as a clean compact keycap inside it.
+    private static let keyHeight = Theme.minimumTarget
+    private static let iconKeyWidth: CGFloat = 40
     private static let barHeight = Theme.minimumTarget + Theme.Space.small
     private static let pageContainerTag = 4100
     private static let pageStackBaseTag = 4200
@@ -44,37 +59,66 @@ final class StreamKeyboardBar: NSObject {
         traits.userInterfaceStyle == .dark ? .black : .white
     }
 
-    private static func makeStyledButton(image: UIImage?, title: String?, label: String, compactWidth: CGFloat? = nil) -> StreamKeyboardKeyButton {
+    private static func makeStyledButton(image: UIImage?,
+                                         title: String?,
+                                         label: String,
+                                         width: CGFloat,
+                                         isChrome: Bool = false,
+                                         isPagePill: Bool = false) -> StreamKeyboardKeyButton {
         let button = StreamKeyboardKeyButton(type: .custom)
+        button.isChromeControl = isChrome
+        button.displayTitle = title
         button.configuration = .plain()
         button.configurationUpdateHandler = { button in
-            let state = (button as? StreamKeyboardKeyButton)?.modifierState ?? (button.isSelected ? 2 : 0)
+            let keyButton = button as? StreamKeyboardKeyButton
+            let state = keyButton?.modifierState ?? (button.isSelected ? 2 : 0)
+            let activeTitle = keyButton?.displayTitle ?? title
+            let chrome = keyButton?.isChromeControl ?? isChrome
+
             var config: UIButton.Configuration
-            if state == 2 {
+            if chrome && isPagePill {
+                config = .filled()
+                config.baseForegroundColor = .label
+                config.baseBackgroundColor = .tertiarySystemFill
+                config.background.strokeColor = .separator
+                config.background.strokeWidth = 0.75
+                config.background.cornerRadius = 8
+                config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
+                config.imagePlacement = .trailing
+                config.imagePadding = 3
+            } else if chrome {
+                config = .plain()
+                config.baseForegroundColor = .label
+                config.background.cornerRadius = 8
+                config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 2, bottom: 5, trailing: 2)
+            } else if state == 2 {
                 config = .filled()
                 config.baseForegroundColor = heldSymbol
                 config.baseBackgroundColor = heldFill
+                config.background.cornerRadius = 8
+                config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 2, bottom: 5, trailing: 2)
             } else if state == 1 {
                 config = .filled()
                 config.baseForegroundColor = .systemBlue
-                config.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.22)
+                config.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.20)
                 config.background.strokeColor = .systemBlue
-                config.background.strokeWidth = 1.5
+                config.background.strokeWidth = 1.25
+                config.background.cornerRadius = 8
+                config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 2, bottom: 5, trailing: 2)
             } else {
-                config = .plain()
+                config = .filled()
                 config.baseForegroundColor = .label
-                config.baseBackgroundColor = heldFill
+                config.baseBackgroundColor = .secondarySystemFill
+                config.background.cornerRadius = 8
+                config.background.backgroundInsets = NSDirectionalEdgeInsets(top: 5, leading: 2, bottom: 5, trailing: 2)
             }
             config.image = image
-            if let title {
+            if let activeTitle {
                 var attrs = AttributeContainer()
-                attrs.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
-                config.attributedTitle = AttributedString(title, attributes: attrs)
+                attrs.font = UIFont.systemFont(ofSize: isPagePill ? 12 : 13, weight: .semibold)
+                config.attributedTitle = AttributedString(activeTitle, attributes: attrs)
             }
             config.contentInsets = .zero
-            config.background.cornerRadius = Theme.Radius.control
-            config.background.backgroundInsets = NSDirectionalEdgeInsets(top: Theme.Space.xSmall, leading: 2,
-                                                                         bottom: Theme.Space.xSmall, trailing: 2)
             button.configuration = config
         }
         button.accessibilityLabel = label
@@ -84,13 +128,12 @@ final class StreamKeyboardBar: NSObject {
         button.largeContentTitle = label
         button.largeContentImage = image
         button.translatesAutoresizingMaskIntoConstraints = false
-        let minW = compactWidth ?? keySize
-        let preferredWidth = button.widthAnchor.constraint(equalToConstant: minW + Theme.Space.small)
-        preferredWidth.priority = .defaultHigh
+        let widthConstraint = button.widthAnchor.constraint(equalToConstant: width)
+        widthConstraint.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(greaterThanOrEqualToConstant: minW),
-            preferredWidth,
-            button.heightAnchor.constraint(equalToConstant: keySize),
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: width),
+            widthConstraint,
+            button.heightAnchor.constraint(equalToConstant: keyHeight),
         ])
         return button
     }
@@ -100,18 +143,55 @@ final class StreamKeyboardBar: NSObject {
         let image: UIImage?
         if let symbolName {
             image = UIImage(systemName: symbolName,
-                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium))
+                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))
         } else if let imageName, let bundled = UIImage(named: imageName) {
-            image = scaledTemplate(bundled, side: 24)
+            image = scaledTemplate(bundled, side: 21)
         } else {
             image = nil
         }
-        return makeStyledButton(image: image, title: nil, label: label)
+        return makeStyledButton(image: image, title: nil, label: label, width: iconKeyWidth)
     }
 
-    /// A compact text-labeled key (e.g. F1-F12, Home, End, PgUp, PgDn, Fn).
+    /// A compact text-labeled keycap (e.g. F1-F12, Home, End, PgUp, PgDn).
     @objc static func makeTextKey(title: String, label: String) -> StreamKeyboardKeyButton {
-        makeStyledButton(image: nil, title: title, label: label, compactWidth: 44)
+        makeStyledButton(image: nil, title: title, label: label, width: title.count >= 4 ? 52 : 44)
+    }
+
+    /// A plain bar control (Done, Paste) visually separated from the scrollable keycaps.
+    @objc static func makeChromeKey(symbolName: String, label: String, emphasized: Bool) -> StreamKeyboardKeyButton {
+        let weight: UIImage.SymbolWeight = emphasized ? .semibold : .medium
+        let image = UIImage(systemName: symbolName,
+                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: weight))
+        return makeStyledButton(image: image, title: nil, label: label, width: iconKeyWidth, isChrome: true)
+    }
+
+    /// Compact pill switcher showing the active bar page ("Keys", "Nav", "Fn").
+    @objc static func makePageButton(title: String, label: String) -> StreamKeyboardKeyButton {
+        let chevron = UIImage(systemName: "chevron.up.chevron.down",
+                              withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold))
+        return makeStyledButton(image: chevron, title: title, label: label, width: 62, isChrome: true, isPagePill: true)
+    }
+
+    @objc static func updatePageButton(_ button: UIButton, title: String) {
+        if let keyButton = button as? StreamKeyboardKeyButton {
+            keyButton.displayTitle = title
+            keyButton.accessibilityValue = title
+        } else {
+            var config = button.configuration ?? .plain()
+            config.title = title
+            button.configuration = config
+        }
+    }
+
+    private static func makeDivider() -> UIView {
+        let divider = UIView()
+        divider.backgroundColor = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            divider.widthAnchor.constraint(equalToConstant: 0.5),
+            divider.heightAnchor.constraint(equalToConstant: 22),
+        ])
+        return divider
     }
 
     /// Single-row bar kept for callers needing a fixed array of keys.
@@ -119,8 +199,8 @@ final class StreamKeyboardBar: NSObject {
         makeMultiPageBar(doneKey: doneKey, pasteKey: nil, pageKey: nil, pages: [keys], width: width)
     }
 
-    /// Multi-page accessory bar: Done, Paste, and Page toggle at the leading edge, followed by
-    /// horizontally scrollable pages (Modifiers, Navigation, Function keys).
+    /// Balanced 3-zone accessory bar:
+    /// Leading page switcher | centered horizontally-scrollable keycap page | Trailing Paste + Done.
     @objc static func makeMultiPageBar(doneKey: UIButton,
                                        pasteKey: UIButton?,
                                        pageKey: UIButton?,
@@ -137,28 +217,64 @@ final class StreamKeyboardBar: NSObject {
         material.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         bar.addSubview(material)
 
-        var fixedLeading: [UIView] = [doneKey]
-        if let pasteKey { fixedLeading.append(pasteKey) }
-        if let pageKey { fixedLeading.append(pageKey) }
+        var leadingViews: [UIView] = []
+        if let pageKey {
+            leadingViews.append(pageKey)
+            leadingViews.append(makeDivider())
+        }
+        let leadingStack = UIStackView(arrangedSubviews: leadingViews)
+        leadingStack.axis = .horizontal
+        leadingStack.alignment = .center
+        leadingStack.distribution = .fill
+        leadingStack.spacing = 6
+        leadingStack.translatesAutoresizingMaskIntoConstraints = false
+        leadingStack.setContentHuggingPriority(.required, for: .horizontal)
+        leadingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        leadingStack.isHidden = leadingViews.isEmpty
+        bar.addSubview(leadingStack)
 
-        let fixedStack = UIStackView(arrangedSubviews: fixedLeading)
-        fixedStack.axis = .horizontal
-        fixedStack.alignment = .center
-        fixedStack.distribution = .fill
-        fixedStack.spacing = 2
-        fixedStack.translatesAutoresizingMaskIntoConstraints = false
-        fixedStack.setContentHuggingPriority(.required, for: .horizontal)
-        fixedStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-        bar.addSubview(fixedStack)
+        var trailingViews: [UIView] = [makeDivider()]
+        if let pasteKey {
+            trailingViews.append(pasteKey)
+        }
+        trailingViews.append(doneKey)
+        let trailingStack = UIStackView(arrangedSubviews: trailingViews)
+        trailingStack.axis = .horizontal
+        trailingStack.alignment = .center
+        trailingStack.distribution = .fill
+        trailingStack.spacing = 4
+        trailingStack.translatesAutoresizingMaskIntoConstraints = false
+        trailingStack.setContentHuggingPriority(.required, for: .horizontal)
+        trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        bar.addSubview(trailingStack)
 
         let scroller = UIScrollView()
         scroller.tag = pageContainerTag
         scroller.showsHorizontalScrollIndicator = false
-        scroller.alwaysBounceHorizontal = false
+        scroller.alwaysBounceHorizontal = true
+        scroller.contentInset = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         scroller.translatesAutoresizingMaskIntoConstraints = false
         bar.addSubview(scroller)
 
-        let pageHolder = UIStackView()
+        let leadingSpacer = UIView()
+        leadingSpacer.translatesAutoresizingMaskIntoConstraints = false
+        let trailingSpacer = UIView()
+        trailingSpacer.translatesAutoresizingMaskIntoConstraints = false
+
+        var holderSubviews: [UIView] = [leadingSpacer]
+        for (index, pageKeys) in pages.enumerated() {
+            let stack = UIStackView(arrangedSubviews: pageKeys)
+            stack.tag = pageStackBaseTag + index
+            stack.axis = .horizontal
+            stack.alignment = .center
+            stack.distribution = .fill
+            stack.spacing = 5
+            stack.isHidden = index != 0
+            holderSubviews.append(stack)
+        }
+        holderSubviews.append(trailingSpacer)
+
+        let pageHolder = UIStackView(arrangedSubviews: holderSubviews)
         pageHolder.axis = .horizontal
         pageHolder.alignment = .center
         pageHolder.distribution = .fill
@@ -166,26 +282,25 @@ final class StreamKeyboardBar: NSObject {
         pageHolder.translatesAutoresizingMaskIntoConstraints = false
         scroller.addSubview(pageHolder)
 
-        for (index, pageKeys) in pages.enumerated() {
-            let stack = UIStackView(arrangedSubviews: pageKeys)
-            stack.tag = pageStackBaseTag + index
-            stack.axis = .horizontal
-            stack.alignment = .center
-            stack.distribution = .fill
-            stack.spacing = 2
-            stack.isHidden = index != 0
-            pageHolder.addArrangedSubview(stack)
-        }
+        let spacerCollapse = leadingSpacer.widthAnchor.constraint(equalToConstant: 0)
+        spacerCollapse.priority = .defaultLow
+        let equalSpacers = leadingSpacer.widthAnchor.constraint(equalTo: trailingSpacer.widthAnchor)
+        equalSpacers.priority = .defaultHigh
 
         let guide = bar.safeAreaLayoutGuide
-        let minHolderWidth = pageHolder.widthAnchor.constraint(greaterThanOrEqualTo: scroller.frameLayoutGuide.widthAnchor)
-        minHolderWidth.priority = .defaultLow
-        NSLayoutConstraint.activate([
-            fixedStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: Theme.Space.xSmall),
-            fixedStack.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+        let scrollerLeading = pageKey != nil
+            ? scroller.leadingAnchor.constraint(equalTo: leadingStack.trailingAnchor, constant: 2)
+            : scroller.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: Theme.Space.xSmall)
 
-            scroller.leadingAnchor.constraint(equalTo: fixedStack.trailingAnchor, constant: Theme.Space.small),
-            scroller.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -Theme.Space.xSmall),
+        NSLayoutConstraint.activate([
+            leadingStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: Theme.Space.xSmall),
+            leadingStack.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+
+            trailingStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -Theme.Space.xSmall),
+            trailingStack.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+
+            scrollerLeading,
+            scroller.trailingAnchor.constraint(equalTo: trailingStack.leadingAnchor, constant: -2),
             scroller.topAnchor.constraint(equalTo: bar.topAnchor),
             scroller.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
 
@@ -193,7 +308,10 @@ final class StreamKeyboardBar: NSObject {
             pageHolder.trailingAnchor.constraint(equalTo: scroller.contentLayoutGuide.trailingAnchor),
             pageHolder.topAnchor.constraint(equalTo: scroller.frameLayoutGuide.topAnchor),
             pageHolder.bottomAnchor.constraint(equalTo: scroller.frameLayoutGuide.bottomAnchor),
-            minHolderWidth,
+            pageHolder.widthAnchor.constraint(greaterThanOrEqualTo: scroller.frameLayoutGuide.widthAnchor, constant: -8),
+
+            spacerCollapse,
+            equalSpacers,
         ])
         return bar
     }
@@ -206,7 +324,8 @@ final class StreamKeyboardBar: NSObject {
             pageView.isHidden = (index != pageIndex)
             index += 1
         }
-        scroller.setContentOffset(.zero, animated: false)
+        scroller.setContentOffset(CGPoint(x: -scroller.contentInset.left, y: 0), animated: false)
+        scroller.setNeedsLayout()
     }
 
     /// Draws a bundled key image at a symbol's size, as a template so it takes the key's color.

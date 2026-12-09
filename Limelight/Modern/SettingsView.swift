@@ -201,8 +201,9 @@ struct SettingsView: View {
 
         Section {
             Toggle("Swap Command and Control on Windows", isOn: $model.swapCmdCtrlOnWindows)
+            Toggle("Shift screen for keyboard", isOn: $model.keyboardShiftsScreen)
         } footer: {
-            SettingsFooter("Swaps Command and Control on hardware keyboards when streaming to Windows or other non-Mac computers.")
+            SettingsFooter("Swaps Command and Control on hardware keyboards for Windows or other non-Mac computers. Shift screen scrolls tapped fields above the on-screen keyboard and can also be toggled by touching and holding the Keyboard host key.")
         }
 
         Section {

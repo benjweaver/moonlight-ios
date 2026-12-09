@@ -1325,11 +1325,12 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         keyboardPageIndex = 0;
 
         SEL clicked = @selector(toolbarButtonClicked:);
-        UIButton* doneKey = [self createKeyWithSymbol:@"keyboard.chevron.compact.down" imageNamed:nil label:@"Done" action:clicked keyCode:0x00 isToggleable:NO repeatable:NO];
-        UIButton* pasteKey = [StreamKeyboardBar makeKeyWithSymbolName:@"doc.on.clipboard" imageName:nil label:@"Paste from Device Clipboard"];
+        StreamKeyboardKeyButton* doneBtn = [StreamKeyboardBar makeChromeKeyWithSymbolName:@"keyboard.chevron.compact.down" label:@"Done" emphasized:YES];
+        UIButton* doneKey = [self configureToolbarButton:doneBtn action:clicked keyCode:0x00 isToggleable:NO repeatable:NO];
+        UIButton* pasteKey = [StreamKeyboardBar makeChromeKeyWithSymbolName:@"doc.on.clipboard" label:@"Paste from Device Clipboard" emphasized:NO];
         [pasteKey addTarget:self action:@selector(pasteFromDeviceClipboard) forControlEvents:UIControlEventTouchUpInside];
 
-        UIButton* pageKey = [StreamKeyboardBar makeTextKeyWithTitle:@"Nav" label:@"Switch keyboard bar page"];
+        UIButton* pageKey = [StreamKeyboardBar makePageButtonWithTitle:@"Keys" label:@"Switch keyboard bar page"];
         [pageKey addTarget:self action:@selector(cycleKeyboardToolbarPage) forControlEvents:UIControlEventTouchUpInside];
         keyboardPageButton = pageKey;
 
@@ -1350,20 +1351,20 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         }
         else {
             modifierPage = @[
-                [self createKeyWithSymbol:nil imageNamed:@"WindowsIcon.png" label:@"Windows" action:clicked keyCode:0x5B isToggleable:YES repeatable:NO],
                 [self createKeyWithSymbol:@"escape" imageNamed:nil label:@"Escape" action:clicked keyCode:0x1B isToggleable:NO repeatable:NO],
                 [self createKeyWithSymbol:@"arrow.right.to.line" imageNamed:nil label:@"Tab" action:clicked keyCode:0x09 isToggleable:NO repeatable:NO],
                 [self createKeyWithSymbol:@"shift" imageNamed:nil label:@"Shift" action:clicked keyCode:0xA0 isToggleable:YES repeatable:NO],
                 [self createKeyWithSymbol:@"control" imageNamed:nil label:@"Control" action:clicked keyCode:0xA2 isToggleable:YES repeatable:NO],
                 [self createKeyWithSymbol:@"alt" imageNamed:nil label:@"Alt" action:clicked keyCode:0xA4 isToggleable:YES repeatable:NO],
+                [self createKeyWithSymbol:nil imageNamed:@"WindowsIcon.png" label:@"Windows" action:clicked keyCode:0x5B isToggleable:YES repeatable:NO],
                 [self createKeyWithSymbol:@"delete.right" imageNamed:nil label:@"Delete" action:clicked keyCode:0x2E isToggleable:NO repeatable:YES],
             ];
         }
 
         NSArray<UIButton*>* navPage = @[
             [self createKeyWithSymbol:@"arrow.left" imageNamed:nil label:@"Left Arrow" action:clicked keyCode:0x25 isToggleable:NO repeatable:YES],
-            [self createKeyWithSymbol:@"arrow.down" imageNamed:nil label:@"Down Arrow" action:clicked keyCode:0x28 isToggleable:NO repeatable:YES],
             [self createKeyWithSymbol:@"arrow.up" imageNamed:nil label:@"Up Arrow" action:clicked keyCode:0x26 isToggleable:NO repeatable:YES],
+            [self createKeyWithSymbol:@"arrow.down" imageNamed:nil label:@"Down Arrow" action:clicked keyCode:0x28 isToggleable:NO repeatable:YES],
             [self createKeyWithSymbol:@"arrow.right" imageNamed:nil label:@"Right Arrow" action:clicked keyCode:0x27 isToggleable:NO repeatable:YES],
             [self createTextKeyWithTitle:@"Home" label:@"Home" action:clicked keyCode:0x24],
             [self createTextKeyWithTitle:@"End" label:@"End" action:clicked keyCode:0x23],
@@ -1452,11 +1453,9 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     if (keyInputField.inputAccessoryView != nil) {
         [StreamKeyboardBar setPage:keyboardPageIndex in:keyInputField.inputAccessoryView];
     }
-    if ([keyboardPageButton isKindOfClass:[UIButton class]]) {
-        NSString* nextTitle = keyboardPageIndex == 0 ? @"Nav" : (keyboardPageIndex == 1 ? @"Fn" : @"Keys");
-        UIButtonConfiguration* cfg = keyboardPageButton.configuration;
-        cfg.title = nextTitle;
-        keyboardPageButton.configuration = cfg;
+    if (keyboardPageButton != nil) {
+        NSString* activeTitle = keyboardPageIndex == 0 ? @"Keys" : (keyboardPageIndex == 1 ? @"Nav" : @"Fn");
+        [StreamKeyboardBar updatePageButton:keyboardPageButton title:activeTitle];
     }
 }
 

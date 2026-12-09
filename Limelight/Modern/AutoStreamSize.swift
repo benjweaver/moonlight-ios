@@ -33,6 +33,8 @@ final class StreamPreferenceKeys: NSObject {
     @objc static let touchpadSensitivity = "streamTouchpadSensitivity"
     /// Bool. Brief background switches auto-resume instead of immediately closing the stream (default true).
     @objc static let quickResumeOnReturn = "streamQuickResumeOnReturn"
+    /// Bool. Scrolls the stream upward to keep tapped fields visible above the on-screen keyboard (default false).
+    @objc static let keyboardShiftsScreen = "streamKeyboardShiftsScreen"
     /// Dictionary keyed by host UUID storing per-host setting overrides.
     @objc static let hostProfileOverrides = "hostProfileOverrides"
     /// Custom host key order per platform ("macos" / "windows").

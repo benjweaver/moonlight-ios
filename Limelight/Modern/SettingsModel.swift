@@ -377,6 +377,12 @@ final class SettingsModel {
             UserDefaults.standard.set(swapCmdCtrlOnWindows, forKey: StreamPreferenceKeys.swapCmdCtrlOnWindows)
         }
     }
+    var keyboardShiftsScreen = false {
+        didSet {
+            guard loaded, keyboardShiftsScreen != oldValue else { return }
+            UserDefaults.standard.set(keyboardShiftsScreen, forKey: StreamPreferenceKeys.keyboardShiftsScreen)
+        }
+    }
     /// Stored inverted, as StreamPreferenceKeys.hostKeysHidden.
     var hostKeysShown = true {
         didSet {
@@ -620,6 +626,7 @@ final class SettingsModel {
         pencilAsPen = settings?.pencilAsPen ?? true
         swipeGestures = SwipeGesturesChoice(rawValue: settings?.swipeGestures ?? 0) ?? .off
         swapCmdCtrlOnWindows = UserDefaults.standard.bool(forKey: StreamPreferenceKeys.swapCmdCtrlOnWindows)
+        keyboardShiftsScreen = UserDefaults.standard.bool(forKey: StreamPreferenceKeys.keyboardShiftsScreen)
         onScreenControls = OnScreenControlsChoice(rawValue: settings?.onscreenControls?.intValue ?? 1) ?? .automatic
         multiController = settings?.multiController ?? true
         swapButtons = settings?.swapABXYButtons ?? false

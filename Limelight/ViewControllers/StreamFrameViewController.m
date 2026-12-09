@@ -134,6 +134,7 @@
     UIButton *_touchModeKey;
     UIButton *_gameControlsKey;
     UIButton *_rotationLockKey; // Keeps the stream on its side however the device is held
+    UIButton *_keyboardHostKey;
     UIButton *_pasteHostKey;
     BOOL _lastTouchModeKeyHidden;
     BOOL _lastGameControlsKeyHidden;
@@ -923,6 +924,52 @@ static NSInteger HostKeysFitting(CGFloat length) {
                         children:@[[self touchModeActionsMenu], zoomSection, [self hostKeysPlacementSubmenu], [self sessionSubmenu]]];
 }
 
+- (BOOL)keyboardShiftsScreenEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:StreamPreferenceKeys.keyboardShiftsScreen];
+}
+
+- (void)setKeyboardShiftsScreenEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:StreamPreferenceKeys.keyboardShiftsScreen];
+    if (!enabled && _keyboardOverlap > 0.0 && _scrollView != nil) {
+        _keyboardOverlap = 0.0;
+        CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
+        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
+        [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self->_scrollView.contentInset = UIEdgeInsetsZero;
+            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
+        } completion:nil];
+    }
+}
+
+- (UIMenu*)keyboardHostKeyMenu {
+    __weak StreamFrameViewController* weakSelf = self;
+    BOOL shiftEnabled = [self keyboardShiftsScreenEnabled];
+    UIImage* shiftIcon = [UIImage systemImageNamed:@"arrow.up.and.down.text.horizontal"]
+        ?: [UIImage systemImageNamed:@"arrow.up.square"];
+    UIAction* shiftToggle = [UIAction actionWithTitle:@"Shift Screen for Keyboard"
+                                                image:shiftIcon
+                                           identifier:nil
+                                              handler:^(UIAction* chosen) {
+        StreamFrameViewController* strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            [strongSelf setKeyboardShiftsScreenEnabled:![strongSelf keyboardShiftsScreenEnabled]];
+        }
+    }];
+    shiftToggle.state = shiftEnabled ? UIMenuElementStateOn : UIMenuElementStateOff;
+    shiftToggle.subtitle = @"Scrolls picture up when typing";
+
+    UIAction* pasteDevice = [UIAction actionWithTitle:@"Paste from Device"
+                                                image:[UIImage systemImageNamed:@"doc.on.clipboard"]
+                                           identifier:nil
+                                              handler:^(UIAction* chosen) {
+        [weakSelf pasteFromDeviceClipboardPressed];
+    }];
+    UIMenu* keyboardSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+                                            options:UIMenuOptionsDisplayInline children:@[shiftToggle, pasteDevice]];
+    return [UIMenu menuWithTitle:@"Keyboard"
+                        children:@[keyboardSection, [self hostKeysPlacementSubmenu], [self sessionSubmenu]]];
+}
+
 - (UIMenu*)rotationLockHostKeyMenu {
     UIMenu* rotationSection;
     if (_streamConfig.automaticResolution) {
@@ -1002,6 +1049,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
     if (key == _rotationLockKey) {
         return [self rotationLockHostKeyMenu];
     }
+    if (key == _keyboardHostKey) {
+        return [self keyboardHostKeyMenu];
+    }
     if (key == _pasteHostKey) {
         return [self pasteHostKeyMenu];
     }
@@ -1023,6 +1073,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
         }
         else if (key == _rotationLockKey) {
             title = @"Rotation";
+        }
+        else if (key == _keyboardHostKey) {
+            title = @"Keyboard";
         }
         else if (key == _pasteHostKey) {
             title = @"Paste";
@@ -1131,22 +1184,22 @@ static NSInteger HostKeysFitting(CGFloat length) {
     if (userLocked) {
         UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold];
         config.image = [UIImage systemImageNamed:@"lock.rotation" withConfiguration:symCfg];
-        config.baseForegroundColor = UIColor.systemOrangeColor;
-        config.background.backgroundColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.24];
-        config.background.strokeColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.55];
-        config.background.strokeWidth = 1.0;
-        config.background.cornerRadius = 12.0;
-        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(3, 3, 3, 3);
+        config.baseForegroundColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+        config.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+        config.background.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28];
+        config.background.strokeWidth = 0.75;
+        config.background.cornerRadius = 11.0;
+        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
     }
     else if (fixedResolution) {
         UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
         config.image = [UIImage systemImageNamed:@"lock.rotation" withConfiguration:symCfg];
-        config.baseForegroundColor = [UIColor colorWithWhite:0.55 alpha:1.0];
-        config.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+        config.baseForegroundColor = [UIColor colorWithWhite:0.50 alpha:1.0];
+        config.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
         config.background.strokeColor = UIColor.clearColor;
         config.background.strokeWidth = 0.0;
-        config.background.cornerRadius = 12.0;
-        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(3, 3, 3, 3);
+        config.background.cornerRadius = 11.0;
+        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
     }
     else {
         UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
@@ -1385,6 +1438,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _touchModeKey = nil;
     _gameControlsKey = nil;
     _rotationLockKey = nil;
+    _keyboardHostKey = nil;
     _pasteHostKey = nil;
     _hostKeyLayoutDirty = YES;
     [self addHostKeys];
@@ -1422,6 +1476,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         }
         else if ([spec.id isEqualToString:@"keyboard"]) {
             button = [self hostKeyWithSymbol:spec.symbol label:spec.label action:@selector(hostKeyboardPressed) side:side group:group];
+            _keyboardHostKey = button;
         }
         else if ([spec.id isEqualToString:@"touchMode"]) {
             button = [self hostKeyWithSymbol:spec.symbol label:spec.label action:@selector(touchModeKeyPressed) side:side group:group];
@@ -2461,6 +2516,16 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 - (void)keyboardWillChangeFrame:(NSNotification *)notification {
     if (_scrollView == nil || _tornDown || _leaving || _inSizeTransition || self.view.window == nil || CGRectIsEmpty(_pictureArea)) {
+        return;
+    }
+    if (![self keyboardShiftsScreenEnabled]) {
+        if (_keyboardOverlap > 0.0) {
+            _keyboardOverlap = 0.0;
+            CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
+            CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
+            _scrollView.contentInset = UIEdgeInsetsZero;
+            _scrollView.contentOffset = CGPointMake(_scrollView.contentOffset.x, clampedY);
+        }
         return;
     }
     CGRect endFrameScreen = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
