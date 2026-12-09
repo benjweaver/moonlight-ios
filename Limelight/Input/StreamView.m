@@ -106,7 +106,11 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     CGFloat touchpadSensitivity;
     BOOL swapCmdCtrlOnWindows;
     CGPoint lastDirectTouchLocation;
+    CFTimeInterval lastDirectTouchTimestamp;
     BOOL hasLastDirectTouchLocation;
+    CGPoint prevDirectTouchLocation;
+    CFTimeInterval prevDirectTouchTimestamp;
+    BOOL hasPrevDirectTouchLocation;
     dispatch_queue_t clipboardQueue;
     NSMutableArray<StreamKeyboardKeyButton*>* toolbarModifierButtons;
     UIButton* keyboardPageButton;
@@ -435,6 +439,13 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 
 - (CGPoint)lastDirectTouchPoint {
     return lastDirectTouchLocation;
+}
+
+- (CFTimeInterval)lastDirectTouchAge {
+    if (!hasLastDirectTouchLocation || lastDirectTouchTimestamp <= 0) {
+        return DBL_MAX;
+    }
+    return MAX(0.0, CACurrentMediaTime() - lastDirectTouchTimestamp);
 }
 
 - (BOOL)pasteFromDeviceClipboard {
@@ -1195,6 +1206,30 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         [self beginFourFingerTapIfNeeded:event]) {
         return;
     }
+    if (touches.count > 0 && absoluteTouchMode &&
+        (onScreenControls == nil || ![onScreenControls hasActiveTouches])) {
+        NSUInteger activeDirectCount = 0;
+        UITouch* singleDirect = nil;
+        for (UITouch* touch in [event allTouches]) {
+            if (touch.type == UITouchTypeDirect &&
+                touch.phase != UITouchPhaseEnded &&
+                touch.phase != UITouchPhaseCancelled) {
+                activeDirectCount++;
+                singleDirect = touch;
+            }
+        }
+        if (activeDirectCount == 1 && singleDirect != nil && [touches containsObject:singleDirect]) {
+            CFTimeInterval now = CACurrentMediaTime();
+            if (hasLastDirectTouchLocation && now - lastDirectTouchTimestamp > 0.25) {
+                prevDirectTouchLocation = lastDirectTouchLocation;
+                prevDirectTouchTimestamp = lastDirectTouchTimestamp;
+                hasPrevDirectTouchLocation = YES;
+            }
+            lastDirectTouchLocation = [singleDirect locationInView:self];
+            lastDirectTouchTimestamp = now;
+            hasLastDirectTouchLocation = YES;
+        }
+    }
     if (touches.count == 0) {
         if (onScreenControls == nil || ![onScreenControls hasActiveTouches]) {
             [self toggleKeyboardIfThreeTouches:event];
@@ -1216,19 +1251,6 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 #endif
     
     if (touches.count > 0) {
-#if !TARGET_OS_TV
-        UITouch* primaryDirect = nil;
-        for (UITouch* touch in touches) {
-            if (touch.type == UITouchTypeDirect) {
-                primaryDirect = touch;
-                break;
-            }
-        }
-        if (primaryDirect != nil) {
-            lastDirectTouchLocation = [primaryDirect locationInView:self];
-            hasLastDirectTouchLocation = YES;
-        }
-#endif
         // We still inform the touch handler even if we're going trigger the
         // keyboard activation gesture. This is important to ensure the touch
         // handler has a consistent view of touch events to correctly suppress
@@ -1262,6 +1284,16 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 #if TARGET_OS_TV
         [self toggleKeyboard];
 #else
+        if (hasLastDirectTouchLocation && CACurrentMediaTime() - lastDirectTouchTimestamp < 0.35) {
+            if (hasPrevDirectTouchLocation) {
+                lastDirectTouchLocation = prevDirectTouchLocation;
+                lastDirectTouchTimestamp = prevDirectTouchTimestamp;
+                hasPrevDirectTouchLocation = NO;
+            } else {
+                hasLastDirectTouchLocation = NO;
+                lastDirectTouchTimestamp = 0;
+            }
+        }
         NSUInteger generation = ++keyboardTapGeneration;
         __weak StreamView* weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(THREE_FINGER_TAP_DELAY * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

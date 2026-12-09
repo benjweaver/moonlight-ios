@@ -78,6 +78,7 @@
 // Coordinates of the most recent direct non-OSC touch in StreamView's coordinate space
 - (BOOL) hasLastDirectTouchPoint;
 - (CGPoint) lastDirectTouchPoint;
+- (CFTimeInterval) lastDirectTouchAge;
 // Live updates from stream/settings UI
 - (void) setTouchpadSensitivity:(CGFloat)sensitivity;
 - (void) setSwapCmdCtrlOnWindows:(BOOL)swap;

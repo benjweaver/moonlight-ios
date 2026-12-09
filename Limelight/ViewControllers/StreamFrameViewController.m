@@ -141,7 +141,7 @@
     BOOL _zoomPanOverride;
     BOOL _suppressZoomOverrideReset;
     BOOL _lastZoomedForMenus;
-    CGFloat _keyboardShiftY;
+    CGFloat _keyboardOverlap;
     BOOL _suspendedForBackground;
     NSDate *_backgroundEnteredAt;
     UIBackgroundTaskIdentifier _backgroundTaskId;
@@ -153,6 +153,9 @@
     UIEdgeInsets _lastHostKeySafeArea;
     UIInterfaceOrientation _lastHostKeyOrientation;
     CGRect _lastHostKeyPictureArea;
+    CGRect _lastHostKeyPictureRect;
+    BOOL _lastHostKeysShown;
+    NSString *_lastHostKeyPlacement;
 #endif
 }
 
@@ -404,6 +407,7 @@
     [_scrollView setMinimumZoomScale:1.0f];
     [_scrollView setMaximumZoomScale:10.0f];
     _scrollView.bouncesZoom = NO;
+    _scrollView.clipsToBounds = YES;
     
     [_scrollView addSubview:_streamView];
     [self.view addSubview:_scrollView];
@@ -543,6 +547,16 @@ static NSInteger HostKeysFitting(CGFloat length) {
                       video.width, video.height);
 }
 
+// Reference rect for placing host keys in the black bars. While an Automatic-resolution stream is
+// rotating or reconnecting, its aspect ratio still reflects the previous orientation until the new
+// stream connects, so use _pictureArea directly rather than floating keys over the middle of the screen.
+- (CGRect)hostKeyReferencePictureRect {
+    if (_streamConfig.automaticResolution && (_inSizeTransition || _pendingRotationReconnect || _reconnecting)) {
+        return _pictureArea;
+    }
+    return [self pictureRect];
+}
+
 // Lays out everything on the screen for its current size and safe area. It runs on every layout
 // pass: when the screen turns, an iPad window is resized, the safe area changes, or a key bar is
 // kept or given back, before the stream starts and while it runs.
@@ -567,10 +581,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
             if (!CGAffineTransformIsIdentity(_scrollView.transform)) {
                 _scrollView.transform = CGAffineTransformIdentity;
             }
+            _keyboardOverlap = 0.0;
+            _scrollView.contentInset = UIEdgeInsetsZero;
             _scrollView.frame = area;
-            if (_keyboardShiftY > 0) {
-                _scrollView.transform = CGAffineTransformMakeTranslation(0, -_keyboardShiftY);
-            }
             _streamView.frame = CGRectMake(0, 0, area.size.width, area.size.height);
             _scrollView.contentSize = area.size;
             _scrollView.contentOffset = CGPointZero;
@@ -1082,6 +1095,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
     Log(LOG_I, @"%@ the stream's rotation", locked ? @"Locking" : @"Unlocking");
     [[NSUserDefaults standardUserDefaults] setBool:locked forKey:StreamPreferenceKeys.landscapeLock];
     [self updateRotationLockKey];
+    if (_rotationLockKey != nil) {
+        _rotationLockKey.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.65 initialSpringVelocity:0.6 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+            self->_rotationLockKey.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
     [self refreshHostKeyMenus];
     [self showHints:@[locked ? @"The stream stays on its side" : @"The stream follows the way you hold the device"]
                      symbols:@[locked ? @"lock.rotation" : @"lock.rotation.open"]];
@@ -1104,10 +1123,41 @@ static NSInteger HostKeysFitting(CGFloat length) {
     if (_rotationLockKey == nil) {
         return;
     }
-    BOOL locked = !_streamConfig.automaticResolution || [self rotationLocked];
-    UIButtonConfiguration* config = _rotationLockKey.configuration;
-    config.image = [UIImage systemImageNamed:locked ? @"lock.rotation" : @"lock.rotation.open"
-                           withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular]];
+    BOOL fixedResolution = !_streamConfig.automaticResolution;
+    BOOL userLocked = !fixedResolution && [self rotationLocked];
+    BOOL locked = fixedResolution || userLocked;
+
+    UIButtonConfiguration* config = _rotationLockKey.configuration ?: [UIButtonConfiguration plainButtonConfiguration];
+    if (userLocked) {
+        UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold];
+        config.image = [UIImage systemImageNamed:@"lock.rotation" withConfiguration:symCfg];
+        config.baseForegroundColor = UIColor.systemOrangeColor;
+        config.background.backgroundColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.24];
+        config.background.strokeColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.55];
+        config.background.strokeWidth = 1.0;
+        config.background.cornerRadius = 12.0;
+        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(3, 3, 3, 3);
+    }
+    else if (fixedResolution) {
+        UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+        config.image = [UIImage systemImageNamed:@"lock.rotation" withConfiguration:symCfg];
+        config.baseForegroundColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+        config.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+        config.background.strokeColor = UIColor.clearColor;
+        config.background.strokeWidth = 0.0;
+        config.background.cornerRadius = 12.0;
+        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(3, 3, 3, 3);
+    }
+    else {
+        UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+        config.image = [UIImage systemImageNamed:@"rectangle.portrait.rotate" withConfiguration:symCfg]
+            ?: [UIImage systemImageNamed:@"lock.rotation.open" withConfiguration:symCfg];
+        config.baseForegroundColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+        config.background.backgroundColor = UIColor.clearColor;
+        config.background.strokeColor = UIColor.clearColor;
+        config.background.strokeWidth = 0.0;
+    }
+
     _rotationLockKey.configuration = config;
     _rotationLockKey.accessibilityValue = locked ? @"On" : @"Off";
     _rotationLockKey.largeContentImage = config.image;
@@ -1612,11 +1662,17 @@ static NSInteger HostKeysFitting(CGFloat length) {
     CGRect bounds = self.view.bounds;
     UIEdgeInsets safe = self.view.safeAreaInsets;
     UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+    CGRect refPicture = [self hostKeyReferencePictureRect];
+    BOOL shown = [self hostKeysShown];
+    NSString* placement = [AutoStreamSize hostKeysPlacementWithHostUUID:_streamConfig.hostUUID];
     if (!_hostKeyLayoutDirty &&
         CGRectEqualToRect(bounds, _lastHostKeyBounds) &&
         UIEdgeInsetsEqualToEdgeInsets(safe, _lastHostKeySafeArea) &&
         orientation == _lastHostKeyOrientation &&
-        CGRectEqualToRect(_pictureArea, _lastHostKeyPictureArea)) {
+        CGRectEqualToRect(_pictureArea, _lastHostKeyPictureArea) &&
+        CGRectEqualToRect(refPicture, _lastHostKeyPictureRect) &&
+        shown == _lastHostKeysShown &&
+        (_lastHostKeyPlacement == placement || [_lastHostKeyPlacement isEqualToString:placement])) {
         return;
     }
     _hostKeyLayoutDirty = NO;
@@ -1624,9 +1680,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _lastHostKeySafeArea = safe;
     _lastHostKeyOrientation = orientation;
     _lastHostKeyPictureArea = _pictureArea;
+    _lastHostKeyPictureRect = refPicture;
+    _lastHostKeysShown = shown;
+    _lastHostKeyPlacement = [placement copy];
 
     BOOL anyKeyVisible = NO;
-    if ([self hostKeysShown]) {
+    if (shown) {
         [self placeShownHostKeys];
         for (UIButton* key in _hostKeys) {
             if (!key.hidden) {
@@ -1744,7 +1803,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
         return;
     }
 
-    CGRect picture = [self pictureRect];
+    CGRect picture = [self hostKeyReferencePictureRect];
     CGFloat leftBar = CGRectGetMinX(picture) - CGRectGetMinX(bounds);
     CGFloat rightBar = CGRectGetMaxX(bounds) - CGRectGetMaxX(picture);
     CGFloat bottomBar = bottom - CGRectGetMaxY(picture);
@@ -2277,6 +2336,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
     _streamConfig.frameRate = frameRate;
     [_streamView retireVideoLayers];
     [_streamView updateStreamAspectRatio];
+    _hostKeyLayoutDirty = YES;
     [self useExternalDisplayIfConnected];
     [self showResizeOverlayWithTitle:overlayTitle];
     [self.view setNeedsLayout];
@@ -2331,8 +2391,10 @@ static NSInteger HostKeysFitting(CGFloat length) {
         return;
     }
     _reconnecting = NO;
+    _hostKeyLayoutDirty = YES;
     [_resizeOverlay hide];
     [_streamView removeRetiredVideoLayers];
+    [self.view setNeedsLayout];
 }
 
 #endif
@@ -2372,7 +2434,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [self endBackgroundTaskIfNeeded];
         [Connection setAudioMuted:NO];
         [Connection endReconnectAudioReuse];
-        _keyboardShiftY = 0;
+        _keyboardOverlap = 0.0;
+        _scrollView.contentInset = UIEdgeInsetsZero;
+        _scrollView.contentOffset = CGPointZero;
         _scrollView.transform = CGAffineTransformIdentity;
         _resizeGeneration++;
         _reconnecting = NO;
@@ -2396,29 +2460,16 @@ static NSInteger HostKeysFitting(CGFloat length) {
 }
 
 - (void)keyboardWillChangeFrame:(NSNotification *)notification {
-    if (_scrollView == nil || _tornDown || _leaving || self.view.window == nil || CGRectIsEmpty(_pictureArea)) {
+    if (_scrollView == nil || _tornDown || _leaving || _inSizeTransition || self.view.window == nil || CGRectIsEmpty(_pictureArea)) {
         return;
     }
     CGRect endFrameScreen = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     id<UICoordinateSpace> screenSpace = self.view.window.screen.coordinateSpace ?: [UIScreen mainScreen].coordinateSpace;
     CGRect keyboardFrame = [self.view convertRect:endFrameScreen fromCoordinateSpace:screenSpace];
-    CGRect intersection = CGRectIntersection(self.view.bounds, keyboardFrame);
-    CGFloat overlap = (!CGRectIsNull(intersection) && intersection.size.height > 0)
-        ? (CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(intersection))
+    CGRect intersection = CGRectIntersection(_pictureArea, keyboardFrame);
+    CGFloat bottomOverlap = (!CGRectIsNull(intersection) && intersection.size.height > 0)
+        ? MAX(0.0, MIN(CGRectGetMaxY(_pictureArea) - CGRectGetMinY(intersection), _pictureArea.size.height * 0.7))
         : 0.0;
-
-    CGFloat shiftY = 0.0;
-    if (overlap > 0.0) {
-        CGFloat keyboardTopY = CGRectGetMinY(intersection);
-        CGFloat anchorY = CGRectGetMidY(_pictureArea);
-        if ([_streamView hasLastDirectTouchPoint]) {
-            CGPoint touchedInView = [self.view convertPoint:[_streamView lastDirectTouchPoint] fromView:_streamView];
-            anchorY = touchedInView.y + _keyboardShiftY;
-        }
-        CGFloat desiredShift = MAX(0.0, anchorY - (keyboardTopY - 24.0));
-        CGFloat maxShift = MIN(overlap, _pictureArea.size.height * 0.65);
-        shiftY = MAX(0.0, MIN(desiredShift, maxShift));
-    }
 
     NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     if (duration <= 0) {
@@ -2426,11 +2477,50 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
     UIViewAnimationCurve curve = (UIViewAnimationCurve)[notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | ((UIViewAnimationOptions)curve << 16);
-    _keyboardShiftY = shiftY;
+
+    if (bottomOverlap <= 1.0) {
+        if (_keyboardOverlap <= 0.0) {
+            return;
+        }
+        _keyboardOverlap = 0.0;
+        CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
+        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
+        [UIView animateWithDuration:duration delay:0 options:options animations:^{
+            self->_scrollView.contentInset = UIEdgeInsetsZero;
+            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
+        } completion:nil];
+        return;
+    }
+
+    CGFloat maxOffsetY = MAX(0.0, _scrollView.contentSize.height + bottomOverlap - _scrollView.bounds.size.height);
+    if (_keyboardOverlap > 1.0) {
+        if (fabs(bottomOverlap - _keyboardOverlap) < 2.0) {
+            return;
+        }
+        _keyboardOverlap = bottomOverlap;
+        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxOffsetY));
+        [UIView animateWithDuration:duration delay:0 options:options animations:^{
+            self->_scrollView.contentInset = UIEdgeInsetsMake(0, 0, bottomOverlap, 0);
+            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
+        } completion:nil];
+        return;
+    }
+
+    _keyboardOverlap = bottomOverlap;
+    CGFloat targetOffsetY = _scrollView.contentOffset.y;
+    if ([_streamView hasLastDirectTouchPoint] && [_streamView lastDirectTouchAge] <= 15.0) {
+        CGFloat anchorContentY = [_streamView lastDirectTouchPoint].y * _scrollView.zoomScale;
+        CGFloat visibleHeight = MAX(0.0, _pictureArea.size.height - bottomOverlap);
+        CGFloat visibleBottomContentY = targetOffsetY + visibleHeight - 36.0;
+        if (anchorContentY > visibleBottomContentY) {
+            CGFloat desiredY = anchorContentY - (visibleHeight - 36.0);
+            targetOffsetY = MAX(0.0, MIN(desiredY, maxOffsetY));
+        }
+    }
+
     [UIView animateWithDuration:duration delay:0 options:options animations:^{
-        self->_scrollView.transform = shiftY > 0
-            ? CGAffineTransformMakeTranslation(0, -shiftY)
-            : CGAffineTransformIdentity;
+        self->_scrollView.contentInset = UIEdgeInsetsMake(0, 0, bottomOverlap, 0);
+        self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, targetOffsetY);
     } completion:nil];
 }
 
@@ -2444,9 +2534,12 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
     UIViewAnimationCurve curve = (UIViewAnimationCurve)[notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | ((UIViewAnimationOptions)curve << 16);
-    _keyboardShiftY = 0.0;
+    _keyboardOverlap = 0.0;
+    CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
+    CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
     [UIView animateWithDuration:duration delay:0 options:options animations:^{
-        self->_scrollView.transform = CGAffineTransformIdentity;
+        self->_scrollView.contentInset = UIEdgeInsetsZero;
+        self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
     } completion:nil];
 }
 #endif
@@ -2862,6 +2955,7 @@ static NSInteger HostKeysFitting(CGFloat length) {
             }
         }
         // The host may only now have said what system it runs, which can give the keys a bar
+        self->_hostKeyLayoutDirty = YES;
         [self.view setNeedsLayout];
 #endif
         
