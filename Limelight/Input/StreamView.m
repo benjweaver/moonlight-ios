@@ -106,9 +106,11 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
     CGFloat touchpadSensitivity;
     BOOL swapCmdCtrlOnWindows;
     CGPoint lastDirectTouchLocation;
+    CGFloat lastDirectTouchNormY;
     CFTimeInterval lastDirectTouchTimestamp;
     BOOL hasLastDirectTouchLocation;
     CGPoint prevDirectTouchLocation;
+    CGFloat prevDirectTouchNormY;
     CFTimeInterval prevDirectTouchTimestamp;
     BOOL hasPrevDirectTouchLocation;
     dispatch_queue_t clipboardQueue;
@@ -439,6 +441,13 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
 
 - (CGPoint)lastDirectTouchPoint {
     return lastDirectTouchLocation;
+}
+
+- (CGFloat)lastDirectTouchNormalizedY {
+    if (!hasLastDirectTouchLocation) {
+        return 0.85;
+    }
+    return lastDirectTouchNormY;
 }
 
 - (CFTimeInterval)lastDirectTouchAge {
@@ -1222,10 +1231,14 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
             CFTimeInterval now = CACurrentMediaTime();
             if (hasLastDirectTouchLocation && now - lastDirectTouchTimestamp > 0.25) {
                 prevDirectTouchLocation = lastDirectTouchLocation;
+                prevDirectTouchNormY = lastDirectTouchNormY;
                 prevDirectTouchTimestamp = lastDirectTouchTimestamp;
                 hasPrevDirectTouchLocation = YES;
             }
             lastDirectTouchLocation = [singleDirect locationInView:self];
+            lastDirectTouchNormY = (self.bounds.size.height > 0)
+                ? MAX(0.0, MIN(1.0, lastDirectTouchLocation.y / self.bounds.size.height))
+                : 0.5;
             lastDirectTouchTimestamp = now;
             hasLastDirectTouchLocation = YES;
         }
@@ -1287,10 +1300,12 @@ static NSString* const RETIRED_VIDEO_ASPECT = @"MLRetiredVideoAspect";
         if (hasLastDirectTouchLocation && CACurrentMediaTime() - lastDirectTouchTimestamp < 0.35) {
             if (hasPrevDirectTouchLocation) {
                 lastDirectTouchLocation = prevDirectTouchLocation;
+                lastDirectTouchNormY = prevDirectTouchNormY;
                 lastDirectTouchTimestamp = prevDirectTouchTimestamp;
                 hasPrevDirectTouchLocation = NO;
             } else {
                 hasLastDirectTouchLocation = NO;
+                lastDirectTouchNormY = 0.85;
                 lastDirectTouchTimestamp = 0;
             }
         }

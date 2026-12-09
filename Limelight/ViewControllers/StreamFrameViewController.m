@@ -143,6 +143,9 @@
     BOOL _suppressZoomOverrideReset;
     BOOL _lastZoomedForMenus;
     CGFloat _keyboardOverlap;
+    CGFloat _rawKeyboardOverlap;
+    CGRect _lastKeyboardEndFrameScreen;
+    BOOL _hasLastKeyboardFrame;
     BOOL _suspendedForBackground;
     NSDate *_backgroundEnteredAt;
     UIBackgroundTaskIdentifier _backgroundTaskId;
@@ -583,11 +586,20 @@ static NSInteger HostKeysFitting(CGFloat length) {
                 _scrollView.transform = CGAffineTransformIdentity;
             }
             _keyboardOverlap = 0.0;
+            _rawKeyboardOverlap = 0.0;
             _scrollView.contentInset = UIEdgeInsetsZero;
             _scrollView.frame = area;
             _streamView.frame = CGRectMake(0, 0, area.size.width, area.size.height);
             _scrollView.contentSize = area.size;
             _scrollView.contentOffset = CGPointZero;
+            if (!_inSizeTransition && _hasLastKeyboardFrame) {
+                [self applyKeyboardOverlap:[self keyboardOverlapForScreenFrame:_lastKeyboardEndFrameScreen]
+                                  duration:0.0
+                                   options:0];
+            }
+            else {
+                [self updateScrollGestures];
+            }
         }
         else {
             _streamView.frame = area;
@@ -930,14 +942,10 @@ static NSInteger HostKeysFitting(CGFloat length) {
 
 - (void)setKeyboardShiftsScreenEnabled:(BOOL)enabled {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:StreamPreferenceKeys.keyboardShiftsScreen];
-    if (!enabled && _keyboardOverlap > 0.0 && _scrollView != nil) {
-        _keyboardOverlap = 0.0;
-        CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
-        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
-        [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
-            self->_scrollView.contentInset = UIEdgeInsetsZero;
-            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
-        } completion:nil];
+    if (_scrollView != nil) {
+        [self applyKeyboardOverlap:_rawKeyboardOverlap
+                          duration:0.25
+                           options:UIViewAnimationOptionBeginFromCurrentState];
     }
 }
 
@@ -1181,35 +1189,21 @@ static NSInteger HostKeysFitting(CGFloat length) {
     BOOL locked = fixedResolution || userLocked;
 
     UIButtonConfiguration* config = _rotationLockKey.configuration ?: [UIButtonConfiguration plainButtonConfiguration];
-    if (userLocked) {
-        UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold];
+    UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
+    if (locked) {
         config.image = [UIImage systemImageNamed:@"lock.rotation" withConfiguration:symCfg];
-        config.baseForegroundColor = [UIColor colorWithWhite:0.92 alpha:1.0];
-        config.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
-        config.background.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28];
-        config.background.strokeWidth = 0.75;
-        config.background.cornerRadius = 11.0;
-        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
-    }
-    else if (fixedResolution) {
-        UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
-        config.image = [UIImage systemImageNamed:@"lock.rotation" withConfiguration:symCfg];
-        config.baseForegroundColor = [UIColor colorWithWhite:0.50 alpha:1.0];
-        config.background.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
-        config.background.strokeColor = UIColor.clearColor;
-        config.background.strokeWidth = 0.0;
-        config.background.cornerRadius = 11.0;
-        config.background.backgroundInsets = NSDirectionalEdgeInsetsMake(4, 4, 4, 4);
+        config.baseForegroundColor = fixedResolution
+            ? [UIColor colorWithWhite:0.50 alpha:1.0]
+            : [UIColor colorWithWhite:0.75 alpha:1.0];
     }
     else {
-        UIImageSymbolConfiguration* symCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
         config.image = [UIImage systemImageNamed:@"rectangle.portrait.rotate" withConfiguration:symCfg]
             ?: [UIImage systemImageNamed:@"lock.rotation.open" withConfiguration:symCfg];
         config.baseForegroundColor = [UIColor colorWithWhite:0.75 alpha:1.0];
-        config.background.backgroundColor = UIColor.clearColor;
-        config.background.strokeColor = UIColor.clearColor;
-        config.background.strokeWidth = 0.0;
     }
+    config.background.backgroundColor = UIColor.clearColor;
+    config.background.strokeColor = UIColor.clearColor;
+    config.background.strokeWidth = 0.0;
 
     _rotationLockKey.configuration = config;
     _rotationLockKey.accessibilityValue = locked ? @"On" : @"Off";
@@ -1331,22 +1325,25 @@ static NSInteger HostKeysFitting(CGFloat length) {
                        swipeGestures:saved.swipeGestures];
 }
 
-// Zooming and panning the picture (absolute mode only, unless _zoomPanOverride is active)
-// take their own touches, so they're off whenever touches go to the host natively,
+// Zooming and panning the picture (absolute mode only, unless _zoomPanOverride or keyboard
+// scroll is active) take their own touches, so they're off whenever touches go to the host natively,
 // in Touchpad mode, or while on-screen controls are active
 - (void)updateScrollGestures {
     if (_scrollView == nil) {
         return;
     }
+    BOOL oscOff = [_streamView getCurrentOscState] == OnScreenControlsLevelOff;
     BOOL normalAllow = [_streamView isAbsoluteTouchMode]
         && ![_streamView isNativeTouchActive]
-        && [_streamView getCurrentOscState] == OnScreenControlsLevelOff;
-    BOOL allow = normalAllow || _zoomPanOverride;
-    _scrollView.panGestureRecognizer.minimumNumberOfTouches = _zoomPanOverride ? 2 : 3;
-    _scrollView.panGestureRecognizer.enabled = allow;
-    _scrollView.pinchGestureRecognizer.enabled = allow;
-    _scrollView.delaysContentTouches = _zoomPanOverride ? NO : allow;
-    if (!allow && _scrollView.zoomScale != 1.0 && !_scrollView.isZooming && !_scrollView.isZoomBouncing) {
+        && oscOff;
+    BOOL keyboardPanAllow = (_keyboardOverlap > 1.0) && oscOff;
+    BOOL allowPan = normalAllow || _zoomPanOverride || keyboardPanAllow;
+    BOOL allowPinch = normalAllow || _zoomPanOverride;
+    _scrollView.panGestureRecognizer.minimumNumberOfTouches = (_zoomPanOverride || keyboardPanAllow) ? 2 : 3;
+    _scrollView.panGestureRecognizer.enabled = allowPan;
+    _scrollView.pinchGestureRecognizer.enabled = allowPinch;
+    _scrollView.delaysContentTouches = (_zoomPanOverride || keyboardPanAllow) ? NO : allowPinch;
+    if (!allowPinch && _scrollView.zoomScale != 1.0 && !_scrollView.isZooming && !_scrollView.isZoomBouncing) {
         [_scrollView setZoomScale:1.0 animated:YES];
     }
 }
@@ -1930,6 +1927,11 @@ static NSInteger HostKeysFitting(CGFloat length) {
         self->_inSizeTransition = NO;
         self->_hostKeyLayoutDirty = YES;
         [self layoutStreamScreen];
+        if (self->_hasLastKeyboardFrame) {
+            [self applyKeyboardOverlap:[self keyboardOverlapForScreenFrame:self->_lastKeyboardEndFrameScreen]
+                              duration:0.2
+                               options:UIViewAnimationOptionBeginFromCurrentState];
+        }
         if (self->_pendingRotationReconnect) {
             self->_pendingRotationReconnect = NO;
             if (self->_streamConfig.automaticResolution || self->_displayMovePending) {
@@ -2490,6 +2492,9 @@ static NSInteger HostKeysFitting(CGFloat length) {
         [Connection setAudioMuted:NO];
         [Connection endReconnectAudioReuse];
         _keyboardOverlap = 0.0;
+        _rawKeyboardOverlap = 0.0;
+        _hasLastKeyboardFrame = NO;
+        _lastKeyboardEndFrameScreen = CGRectZero;
         _scrollView.contentInset = UIEdgeInsetsZero;
         _scrollView.contentOffset = CGPointZero;
         _scrollView.transform = CGAffineTransformIdentity;
@@ -2514,27 +2519,113 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
 }
 
-- (void)keyboardWillChangeFrame:(NSNotification *)notification {
-    if (_scrollView == nil || _tornDown || _leaving || _inSizeTransition || self.view.window == nil || CGRectIsEmpty(_pictureArea)) {
-        return;
+- (CGFloat)keyboardOverlapForScreenFrame:(CGRect)endFrameScreen {
+    if (self.view.window == nil || CGRectIsEmpty(_pictureArea) || CGRectIsEmpty(endFrameScreen)) {
+        return 0.0;
     }
-    if (![self keyboardShiftsScreenEnabled]) {
-        if (_keyboardOverlap > 0.0) {
-            _keyboardOverlap = 0.0;
-            CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
-            CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
-            _scrollView.contentInset = UIEdgeInsetsZero;
-            _scrollView.contentOffset = CGPointMake(_scrollView.contentOffset.x, clampedY);
-        }
-        return;
-    }
-    CGRect endFrameScreen = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     id<UICoordinateSpace> screenSpace = self.view.window.screen.coordinateSpace ?: [UIScreen mainScreen].coordinateSpace;
     CGRect keyboardFrame = [self.view convertRect:endFrameScreen fromCoordinateSpace:screenSpace];
     CGRect intersection = CGRectIntersection(_pictureArea, keyboardFrame);
-    CGFloat bottomOverlap = (!CGRectIsNull(intersection) && intersection.size.height > 0)
-        ? MAX(0.0, MIN(CGRectGetMaxY(_pictureArea) - CGRectGetMinY(intersection), _pictureArea.size.height * 0.7))
+    CGFloat maxUsefulOverlap = MAX(0.0, _pictureArea.size.height - 44.0);
+    return (!CGRectIsNull(intersection) && intersection.size.height > 0)
+        ? MAX(0.0, MIN(CGRectGetMaxY(_pictureArea) - CGRectGetMinY(intersection), maxUsefulOverlap))
         : 0.0;
+}
+
+- (void)applyKeyboardOverlap:(CGFloat)actualOverlap duration:(NSTimeInterval)duration options:(UIViewAnimationOptions)options {
+    if (_scrollView == nil) {
+        return;
+    }
+    _rawKeyboardOverlap = actualOverlap;
+    CGFloat targetOverlap = [self keyboardShiftsScreenEnabled] ? actualOverlap : 0.0;
+
+    if (targetOverlap <= 1.0) {
+        if (_keyboardOverlap <= 0.0) {
+            return;
+        }
+        _keyboardOverlap = 0.0;
+        [self updateScrollGestures];
+        CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
+        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
+        if (duration <= 0.0) {
+            _scrollView.contentInset = UIEdgeInsetsZero;
+            _scrollView.contentOffset = CGPointMake(_scrollView.contentOffset.x, clampedY);
+            return;
+        }
+        [UIView animateWithDuration:duration delay:0 options:options animations:^{
+            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
+        } completion:^(BOOL finished) {
+            if (self->_keyboardOverlap <= 0.0) {
+                self->_scrollView.contentInset = UIEdgeInsetsZero;
+            }
+        }];
+        return;
+    }
+
+    BOOL growing = (targetOverlap > _keyboardOverlap + 0.5);
+    if (!growing && fabs(targetOverlap - _keyboardOverlap) < 2.0) {
+        return;
+    }
+
+    CGFloat maxOffsetY = MAX(0.0, _scrollView.contentSize.height + targetOverlap - _scrollView.bounds.size.height);
+    CGFloat targetOffsetY = _scrollView.contentOffset.y;
+    if (growing) {
+        CGFloat normY = ([_streamView hasLastDirectTouchPoint] && [_streamView lastDirectTouchAge] <= 60.0)
+            ? [_streamView lastDirectTouchNormalizedY]
+            : 0.85;
+        CGFloat anchorContentY = normY * _scrollView.contentSize.height;
+        CGFloat visibleHeight = MAX(0.0, _pictureArea.size.height - targetOverlap);
+        CGFloat visibleBottomContentY = targetOffsetY + visibleHeight - 40.0;
+        if (anchorContentY > visibleBottomContentY) {
+            CGFloat desiredY = anchorContentY - (visibleHeight - 40.0);
+            targetOffsetY = MAX(0.0, MIN(desiredY, maxOffsetY));
+        }
+    }
+    else {
+        targetOffsetY = MAX(0.0, MIN(targetOffsetY, maxOffsetY));
+    }
+
+    _keyboardOverlap = targetOverlap;
+    [self updateScrollGestures];
+
+    if (duration <= 0.0) {
+        _scrollView.contentInset = UIEdgeInsetsMake(0, 0, targetOverlap, 0);
+        _scrollView.contentOffset = CGPointMake(_scrollView.contentOffset.x, targetOffsetY);
+        return;
+    }
+
+    if (growing) {
+        _scrollView.contentInset = UIEdgeInsetsMake(0, 0, targetOverlap, 0);
+        [UIView animateWithDuration:duration delay:0 options:options animations:^{
+            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, targetOffsetY);
+        } completion:nil];
+    }
+    else {
+        CGFloat nextOverlap = targetOverlap;
+        [UIView animateWithDuration:duration delay:0 options:options animations:^{
+            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, targetOffsetY);
+        } completion:^(BOOL finished) {
+            if (fabs(self->_keyboardOverlap - nextOverlap) < 0.5) {
+                self->_scrollView.contentInset = UIEdgeInsetsMake(0, 0, nextOverlap, 0);
+            }
+        }];
+    }
+}
+
+- (void)keyboardWillChangeFrame:(NSNotification *)notification {
+    if (_scrollView == nil || _tornDown || _leaving) {
+        return;
+    }
+    CGRect endFrameScreen = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    _lastKeyboardEndFrameScreen = endFrameScreen;
+    _hasLastKeyboardFrame = !CGRectIsEmpty(endFrameScreen);
+    if (_inSizeTransition || self.view.window == nil || CGRectIsEmpty(_pictureArea)) {
+        return;
+    }
+    CGFloat actualOverlap = [self keyboardOverlapForScreenFrame:endFrameScreen];
+    if (actualOverlap <= 0.0) {
+        _hasLastKeyboardFrame = NO;
+    }
 
     NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     if (duration <= 0) {
@@ -2542,70 +2633,22 @@ static NSInteger HostKeysFitting(CGFloat length) {
     }
     UIViewAnimationCurve curve = (UIViewAnimationCurve)[notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | ((UIViewAnimationOptions)curve << 16);
-
-    if (bottomOverlap <= 1.0) {
-        if (_keyboardOverlap <= 0.0) {
-            return;
-        }
-        _keyboardOverlap = 0.0;
-        CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
-        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
-        [UIView animateWithDuration:duration delay:0 options:options animations:^{
-            self->_scrollView.contentInset = UIEdgeInsetsZero;
-            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
-        } completion:nil];
-        return;
-    }
-
-    CGFloat maxOffsetY = MAX(0.0, _scrollView.contentSize.height + bottomOverlap - _scrollView.bounds.size.height);
-    if (_keyboardOverlap > 1.0) {
-        if (fabs(bottomOverlap - _keyboardOverlap) < 2.0) {
-            return;
-        }
-        _keyboardOverlap = bottomOverlap;
-        CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxOffsetY));
-        [UIView animateWithDuration:duration delay:0 options:options animations:^{
-            self->_scrollView.contentInset = UIEdgeInsetsMake(0, 0, bottomOverlap, 0);
-            self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
-        } completion:nil];
-        return;
-    }
-
-    _keyboardOverlap = bottomOverlap;
-    CGFloat targetOffsetY = _scrollView.contentOffset.y;
-    if ([_streamView hasLastDirectTouchPoint] && [_streamView lastDirectTouchAge] <= 15.0) {
-        CGFloat anchorContentY = [_streamView lastDirectTouchPoint].y * _scrollView.zoomScale;
-        CGFloat visibleHeight = MAX(0.0, _pictureArea.size.height - bottomOverlap);
-        CGFloat visibleBottomContentY = targetOffsetY + visibleHeight - 36.0;
-        if (anchorContentY > visibleBottomContentY) {
-            CGFloat desiredY = anchorContentY - (visibleHeight - 36.0);
-            targetOffsetY = MAX(0.0, MIN(desiredY, maxOffsetY));
-        }
-    }
-
-    [UIView animateWithDuration:duration delay:0 options:options animations:^{
-        self->_scrollView.contentInset = UIEdgeInsetsMake(0, 0, bottomOverlap, 0);
-        self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, targetOffsetY);
-    } completion:nil];
+    [self applyKeyboardOverlap:actualOverlap duration:duration options:options];
 }
 
 - (void)keyboardWillHide:(NSNotification *)notification {
     if (_scrollView == nil) {
         return;
     }
+    _hasLastKeyboardFrame = NO;
+    _lastKeyboardEndFrameScreen = CGRectZero;
     NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     if (duration <= 0) {
         duration = 0.25;
     }
     UIViewAnimationCurve curve = (UIViewAnimationCurve)[notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | ((UIViewAnimationOptions)curve << 16);
-    _keyboardOverlap = 0.0;
-    CGFloat maxUninsetY = MAX(0.0, _scrollView.contentSize.height - _scrollView.bounds.size.height);
-    CGFloat clampedY = MAX(0.0, MIN(_scrollView.contentOffset.y, maxUninsetY));
-    [UIView animateWithDuration:duration delay:0 options:options animations:^{
-        self->_scrollView.contentInset = UIEdgeInsetsZero;
-        self->_scrollView.contentOffset = CGPointMake(self->_scrollView.contentOffset.x, clampedY);
-    } completion:nil];
+    [self applyKeyboardOverlap:0.0 duration:duration options:options];
 }
 #endif
 
